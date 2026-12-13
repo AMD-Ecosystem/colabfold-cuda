@@ -36,10 +36,10 @@ __global__ void layerNormK(const float* x, float* y, int rows, int C, const floa
   const float* xr = x + (size_t)row * C;
   float s = 0; for (int c = lane; c < C; c += 32) s += xr[c];
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
-  float mean = s / C, v = 0;
+  float mean = __fdividef(s, (float)C), v = 0;
   for (int c = lane; c < C; c += 32) { float d = xr[c] - mean; v += d * d; }
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
-  float inv = rsqrtf(v / C + 1e-5f);
+  float inv = rsqrtf(__fdividef(v, (float)C) + 1e-5f);
   for (int c = lane; c < C; c += 32) y[(size_t)row * C + c] = (xr[c] - mean) * inv * scale[c] + offset[c];
 }
 __global__ void biasK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
@@ -148,7 +148,7 @@ __global__ void softmaxK(float* __restrict__ S, int rows, float scale) {
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
       int j = threadIdx.x + k * 256;
-      if (j < rows) { float e = expf(sv[k] - m); sv[k] = e; sum += e; }
+      if (j < rows) { float e = __expf(sv[k] - m); sv[k] = e; sum += e; }
     }
     #pragma unroll
     for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
@@ -159,7 +159,7 @@ __global__ void softmaxK(float* __restrict__ S, int rows, float scale) {
       for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
       if (threadIdx.x == 0) red[0] = v; }
     __syncthreads();
-    float inv = 1.f / red[0];
+    float inv = __fdividef(1.f, red[0]);
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
       int j = threadIdx.x + k * 256;
@@ -176,14 +176,14 @@ __global__ void softmaxK(float* __restrict__ S, int rows, float scale) {
     for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(~0u, v, o)); if (threadIdx.x == 0) red[0] = v; }
   __syncthreads(); m = red[0]; __syncthreads();
   float sum = 0;
-  for (int j = threadIdx.x; j < rows; j += blockDim.x) { float e = expf(s[j] - m); s[j] = e; sum += e; }
+  for (int j = threadIdx.x; j < rows; j += blockDim.x) { float e = __expf(s[j] - m); s[j] = e; sum += e; }
   for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
   if ((threadIdx.x & 31) == 0) red[threadIdx.x / 32] = sum;
   __syncthreads();
   if (threadIdx.x < 32) { float v = threadIdx.x < blockDim.x / 32 ? red[threadIdx.x] : 0.f;
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o); if (threadIdx.x == 0) red[0] = v; }
   __syncthreads();
-  float inv = 1.f / red[0];
+  float inv = __fdividef(1.f, red[0]);
   for (int j = threadIdx.x; j < rows; j += blockDim.x) s[j] *= inv;
 }
 __global__ void toHalfRowsK(const float* __restrict__ x, __half* __restrict__ y, size_t n) {

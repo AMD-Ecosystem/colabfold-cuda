@@ -1,9 +1,6 @@
 # Protein language models in CUDA
 
-The protein language-model towers that the folding networks read, kept apart from those networks so that any model
-can use one. A tower turns a protein chain's residues into per-residue states; what a model does with them is the
-model's own and lives with it. This folder is a library: it has no binary of its own, and its towers run inside
-`cf-ef2` and `cf-af3`.
+The ESM-C and ESM2 towers run inside `cf-ef2` and `cf-af3` respectively, or on their own with `cf-plm`.
 
 | tower | file | read by | weights |
 |---|---|---|---|
@@ -23,6 +20,27 @@ Chai-1).
 Chai-1 stays in the AlphaFold 3 family: apart from these embeddings its network is AlphaFold 3's - a pairformer
 with an MSA module and templates, the atom transformer, the diffusion sampler, the confidence head - and it runs
 on af3's kernels. A language model is a part a model plugs in, not a family.
+
+## Standalone residue states
+
+Build with `bash build.sh plm` and pass one protein chain in uppercase (standard residues or X).
+
+```sh
+./cf-plm --model=esmc-600m --sequence="$SEQ" --out=example
+```
+
+Use `esmc-300m` (960 channels), `esmc-600m` (1152), `esmc-6b` (2560) or `esm2-3b` (2560).
+The file `example_embeddings.npy` contains one FP32 row per residue after final LayerNorm, excluding BOS and EOS.
+Weights are fetched into `~/.cache/localfold` or `--weights-dir=DIR`, or loaded directly with `--bundle=DIR`.
+ESM-C supports `--fast` (default), `--no-fp8` and `--exact`.
+ESM2 uses Chai-1's resident int8 weights in all modes.
+
+## During folding
+
+Add `--save-plm-embeddings` to a single local Chai-1 or ESMFold2 job on one GPU with the tower enabled.
+The file `<prefix>_plm_embeddings.npy` contains final states in protein chain order before token mapping or layer mixing.
+For multiple chains, `<prefix>_plm_offsets.npy` stores cumulative residue counts from zero through the total as FP32.
+With `cf-ef2` also built, run `python plm/gate.py esmc-600m` to compare standalone and folding outputs for that model.
 
 ---
 
