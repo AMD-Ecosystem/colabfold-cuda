@@ -165,6 +165,7 @@ than fetched. Folds are byte-identical either way.
 | `--motif=<file>`, `--motif-until=<A>` | | motif inpainting: at each diffusion step the listed atoms are placed at their target coordinates, fitted rigidly so the motif keeps its shape and the fold chooses where it sits. Lines `<token> <atom> <x> <y> <z>` (a token 0-based, or `-<asym id>` for a whole chain), three at least. An atomised residue is one token an atom: that includes a ligand-bonded one in OpenBind-0 and RF3, and an X in RF3. `--motif-until` stops it below that noise level |
 | `--frames=<dir>` | | write every intermediate result as it lands (see [Output](#output)) |
 | `--save-embeddings`, `--save-distogram` | | write what AlphaFold 3's flags of the same names write (see [Output](#output)) |
+| `--embeddings-only` | | write the same trunk arrays as `--save-embeddings` and skip diffusion and confidence scoring (one GPU, seed and sample, without server, frames or distogram output) |
 | `--exact` | | float32 throughout; slower. The default fast path stores in f16/bf16 on the tensor cores and accumulates in float32 |
 | `--no-fp8` | | on a card with FP8 (compute capability 8.9 and up: L4, RTX, Blackwell; not Hopper, where the FP8 forms measured slower and are off), skip the FP8 matrix products, an approximation, and fold as an A100 does. Elsewhere it changes nothing |
 | `--gpus=N\|all` | 1 | one fold split across several GPUs. Not with `--batch`, `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor with `chai1` or `opendde` |

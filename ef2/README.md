@@ -106,6 +106,7 @@ never fetched from the network behind it. Folds are the same either way.
 | flag | default | |
 |---|---|---|
 | `--out=<path>` | `fold.pdb` | the structure; the other outputs are named after it |
+| `--save-embeddings`, `--embeddings-only` | | save the [embeddings](#output) with the fold or stop after the trunk (one GPU, without frames, server or oracle) |
 | `--seed=N` | 0 | the sampler's noise (a job's `modelSeeds` are not read) |
 | `--steps=N` | 200 | scheduled sampler steps, of which the levels above sigma 256 are dropped: 200 runs 134 - what biohub's own `ESMFold2Processor.fold` runs. The checkpoint's `inference_num_steps` (14, 10 run; 68 in 2.1) is only its `model.forward` default, and tears per-atom tokens apart; `--steps=64` (44 run) is the cheaper floor for those |
 | `--passes=N` | the checkpoint's (its recycles + 1, else 4) | trunk passes |
@@ -136,6 +137,7 @@ For `--out=fold.pdb`:
 | `fold.pdb` | the structure; B-factors are pLDDT |
 | `fold_confidences.json` | per-atom pLDDT, the PAE matrix, contact probabilities, token chain/residue ids - AlphaFold 3's layout |
 | `fold_summary_confidences.json` | pTM, ipTM (complexes), mean pLDDT |
+| `fold_single_inputs.npy`, `fold_pair_embeddings.npy` | input embedder single (T, Si) and final trunk pair (T, T, C) in FP32 |
 
 ### Watching a fold
 

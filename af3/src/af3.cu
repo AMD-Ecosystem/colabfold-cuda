@@ -135,6 +135,7 @@ static int foldMain(int argc, char** argv) {
   DiffusionOptions diffusion;     // --schedule=geometric, --update=exponential, --no-churn (sampler.cuh)
   // --af3-defaults: AlphaFold 3's own run_alphafold.py settings - 10 recycles (11 trunk passes) and
   // 5 diffusion samples - where the command does not set them; the plain defaults are the page's
+  bool embeddingsOnly = false;
   bool af3Defaults = false, modelDefaults = false, saveEmbeddings = false, saveDistogram = false;
   uint64_t seed = 42; std::string out = "fold.pdb", bundleDir, family, seedsArg, framesDir, esmBundle;
   bool waitInput = false;   // start up (CUDA, the weights on the device) while the input is still being exported
@@ -165,6 +166,7 @@ static int foldMain(int argc, char** argv) {
     else if (int r = diffusionFlag(argv[i], diffusion)) { if (r < 0) return 1; }                 // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--sigma-max=", 12)) SAMPLER_SIGMA_MAX = atof(argv[i] + 12);   // where diffusion starts
     else if (!strncmp(argv[i], "--frames=", 9)) framesDir = argv[i] + 9;   // each step's prediction, streamed (FrameStreamer)
+    else if (!strcmp(argv[i], "--embeddings-only")) embeddingsOnly = saveEmbeddings = true;
     else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
     else if (!strcmp(argv[i], "--save-distogram")) saveDistogram = true;
     else if (!strncmp(argv[i], "--seed=", 7)) seed = strtoull(argv[i] + 7, nullptr, 10);
@@ -180,6 +182,9 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--detach-output")) {}                              // (read below)
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }     // (as af2 and ef2 refuse one)
   }
+  if (embeddingsOnly && (!framesDir.empty() || !serveDir.empty() || saveDistogram)) {
+    fprintf(stderr, "--embeddings-only requires no frames, no server and no distogram\n"); return 1;
+  }
   if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
   if (memoryGB > 0) memBudget((size_t)(memoryGB * 1e9));     // (before the weights: they count)
   auto t0 = std::chrono::steady_clock::now();
@@ -191,6 +196,19 @@ static int foldMain(int argc, char** argv) {
     return parts;
   };
   std::vector<std::string> inputs = splitList(argv[1]), outs = splitList(out);
+  if (embeddingsOnly) {
+    if (inputs.empty() || outs.size() != inputs.size()) {
+      fprintf(stderr, "--embeddings-only needs one output per input\n"); return 1;
+    }
+    std::set<std::string> bases;
+    for (auto path : outs) {
+      if (path.size() > 4 && (path.substr(path.size()-4) == ".pdb" || path.substr(path.size()-4) == ".cif"))
+        path.resize(path.size()-4);
+      if (path == "/dev/null" || !bases.insert(path).second) {
+        fprintf(stderr, "--embeddings-only needs unique output paths on disk\n"); return 1;
+      }
+    }
+  }
   if (inputs.size() > 1 && outs.size() != inputs.size()) {
     fprintf(stderr, "%zu inputs and %zu --out paths: a batch names one output per input\n", inputs.size(), outs.size()); return 1;
   }
@@ -235,6 +253,9 @@ static int foldMain(int argc, char** argv) {
     }
     if (modelDefaults) { if (!applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1; }
     else { if (!setR) recycles = 10; if (!setS) samples = 5; }
+  }
+  if (embeddingsOnly && samples != 1) {
+    fprintf(stderr, "--embeddings-only requires one sample (use --samples=1 with multi-sample defaults)\n"); return 1;
   }
   const uint64_t seedArg = seed;
   // 🔴 THE SEED A FOLD RUNS WITH, which a served job sets: runInput read `seedArg` - the server's own start-up
@@ -314,6 +335,9 @@ static int foldMain(int argc, char** argv) {
     for (int k = 0; k < (int)M.meta("job.seeds.count"); ++k) seedList.push_back((uint64_t)M.meta("job.seeds." + std::to_string(k)));
   } else {
     seedList.push_back(seed);
+  }
+  if (embeddingsOnly && seedList.size() != 1) {
+    fprintf(stderr, "--embeddings-only requires exactly one seed (no confidence ranking)\n"); return 1;
   }
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)
   printf("loaded %zu entries in %.1f s; %d tokens\n", M.index.size(),
@@ -422,7 +446,7 @@ static int foldMain(int argc, char** argv) {
   // was told the residues' limit, 3,562 on a 40 GB A100, where 3,392 is then refused by this one at ~1,829)
   if (mg::WORLD == 1 && !openddeFits(tokens, fast)) return 1;
   if (mg::WORLD == 1 && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
-                                  pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
+                                  !saveEmbeddings && pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
   if (mg::WORLD == 1 && !deepMsaFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast)) return 1;
   bool tf32 = F32_TF32; F32_TF32 = false;          // target_feat once, in full f32: it feeds everything
   float* tfDev = buildTargetFeat();
@@ -731,7 +755,7 @@ static int foldMain(int argc, char** argv) {
     // the distogram's contact probabilities, for the confidences file (off the residue batch)
     // (a sharded pair: after the diffusion, once rank 0 holds the whole pair)
     // (out == "/dev/null": no confidences file is written unless many samples write their own)
-    const bool needContact = out != "/dev/null";
+    const bool needContact = !embeddingsOnly && out != "/dev/null";
     std::vector<float> contact = (sharded(t) || !needContact) ? std::vector<float>() : contactProbabilities(t);
     // --save-embeddings / --save-distogram: what AF3's --save_embeddings and --save_distogram write -
     // the trunk's final single (tokens x 384) and pair (tokens x tokens x 128) representations, and
@@ -759,6 +783,12 @@ static int foldMain(int argc, char** argv) {
         }
         writeNpy(npyPath(base + "_distogram.npy"), p, { n, n, (size_t)bins });
       }
+    }
+    // Downloads above have synchronized the trunk. The batch loop owns the trunk and input segments.
+    if (embeddingsOnly) {
+      if (profiling) prof::stop(40);
+      releaseScratch();
+      return 0;
     }
     // OpenDDE: the expander and refiner, then everything after runs on the structural tokens
     bool structural = M.flag("trunk.dialect.structuralTokens");
@@ -1365,7 +1395,7 @@ int main(int argc, char** argv) {
     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: one fold across several GPUs (before any CUDA call: multigpu.cuh)
     if (world > 1)
       for (int i = 1; i < argc; ++i)
-        if (!strncmp(argv[i], "--serve", 7) ||
+        if (!strcmp(argv[i], "--embeddings-only") || !strncmp(argv[i], "--serve", 7) ||
             !strncmp(argv[i], "--save-", 7) || !strncmp(argv[i], "--frames", 8) || !strncmp(argv[i], "--recycle-tolerance", 19)) {
           fprintf(stderr, "several GPUs fold one job at a time: no %s\n", argv[i]); return 1;
         }

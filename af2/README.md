@@ -80,6 +80,7 @@ carries any of them is refused by name rather than folded without it, and so are
 | flag | default | |
 |---|---|---|
 | `--out=<path>` | `fold.pdb` | the structure; the other outputs are named after it |
+| `--save-embeddings`, `--embeddings-only` | | save the [embeddings](#output) with the fold or stop after the trunk (fixed recycles, without frames, server or oracle) |
 | `--recycles=N` | 3 | N+1 passes through the network |
 | `--tolerance=<A>` | off | stop early once a pass moves the structure less than this (ColabFold's rule, from the second pass on) |
 | `--frames=<dir>` | | write every pass's result as it lands (see "Watching a fold") |
@@ -104,6 +105,7 @@ For `--out=fold.pdb`:
 | `fold.pdb` | the structure; B-factors are pLDDT, one chain per input chain |
 | `fold_confidences.json` | per-atom pLDDT, the PAE matrix, contact probabilities (monomer models only), token chain/residue ids - AlphaFold 3's layout, so the same viewers read it |
 | `fold_summary_confidences.json` | pTM, ipTM (complexes), mean pLDDT |
+| `fold_single_embeddings.npy`, `fold_pair_embeddings.npy` | final Evoformer single (L, 384) and pair (L, L, 128) in FP32 |
 | `fold.a3m` | the searched alignment (`--search`) |
 | `fold_relaxed.pdb` | (`--relax`) the relaxed structure, hydrogens included, B-factors the residue's pLDDT |
 
