@@ -336,22 +336,19 @@ __global__ void tmChainRowsK(const float* tm, const int* chainOf, double* out, i
 // and ipTM is a max-of-means over. `atomToken`/`atomMask`: for each chain's mean pLDDT
 struct Confidence { std::vector<float> plddtAtom, plddtToken, pae, atomMask, pairChainsIptm; std::vector<double> tmChainRows; std::vector<int> atomToken; double ptm, iptm, meanPlddt; };
 
-// ESMFold2's directional score uses the global d0, including for same-chain
-// pairs. Reuse the interface sums' scratch before computing the JSON scores.
-inline void accumulatePairScores(std::vector<float>& scores, const InterfaceTm& it, const float* tm,
-                                 double* scratchRows, int T, int first, int rows) {
-  const int nc = it.L.nc();
-  if (scores.empty()) scores.resize((size_t)nc * nc);
-  tmChainRowsK<<<rows, 256, nc * sizeof(double), STREAM>>>(tm, it.chainOf, scratchRows, T, nc, 0);
-  std::vector<double> sums((size_t)rows * nc);
-  CK(cudaMemcpy(sums.data(), scratchRows, sums.size() * sizeof(double), cudaMemcpyDeviceToHost));
-  for (int r = 0; r < rows; ++r) {
-    const int anchor = it.L.of[first + r];
+// ESMFold2's pair_chains_iptm[c, a]: the best anchor in chain a over chain c, using the global d0 even
+// on the diagonal. The JSON's chain_pair_iptm takes anchors in either chain and the interface d0 (ptm.h).
+inline std::vector<float> pairChainsIptm(const ptm::Layout& L, const double* rows) {
+  const int nc = L.nc();
+  std::vector<double> sums(L.of.size() * nc);
+  CK(cudaMemcpy(sums.data(), rows, sums.size() * sizeof(double), cudaMemcpyDeviceToHost));
+  std::vector<float> scores((size_t)nc * nc);
+  for (size_t i = 0; i < L.of.size(); ++i)
     for (int c = 0; c < nc; ++c) {
-      float& score = scores[(size_t)c * nc + anchor];
-      score = std::max(score, (float)(sums[(size_t)r * nc + c] / it.L.count[c]));
+      float& score = scores[(size_t)c * nc + L.of[i]];
+      score = std::max((float)(sums[i * nc + c] / L.count[c]), score);
     }
-  }
+  return scores;
 }
 
 // consume: the trunk's z is read by nothing after this call - on a card short of room the head then works in it
@@ -569,7 +566,10 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     float* tmI = scratch<float>("cf.tmInterface", P);
     tmInterfaceK<<<blocks(P), 256, 0, STREAM>>>(paeL, tmI, P, 0, T, pb, it.chainOf, nc, it.tables);
     double* dRows = scratch<double>("cf.tmChainRows", (size_t)T * nc);
-    if (pairScores) accumulatePairScores(out.pairChainsIptm, it, tmD, dRows, T, 0, T);
+    if (pairScores) {
+      tmChainRowsK<<<T, 256, nc * sizeof(double), STREAM>>>(tmD, it.chainOf, dRows, T, nc, 0);
+      out.pairChainsIptm = pairChainsIptm(it.L, dRows);
+    }
     tmChainRowsK<<<T, 256, nc * sizeof(double), STREAM>>>(tmI, it.chainOf, dRows, T, nc, 0);
     out.tmChainRows.resize((size_t)T * nc);
     CK(cudaMemcpy(out.tmChainRows.data(), dRows, out.tmChainRows.size() * 8, cudaMemcpyDeviceToHost));

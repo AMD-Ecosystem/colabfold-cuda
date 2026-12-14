@@ -390,7 +390,8 @@ __global__ void symmetriseShareK(const __nv_bfloat16* z, const __nv_bfloat16* zT
 // the contact probabilities of every pair (rank 0's; the others return nothing): each rank's rows off its rows of z and
 // of z^T (a transposed share made for this and given back), the rows all-gathered
 template <class ContactsK>
-inline std::vector<float> shardedContactsEf2(int T, int C, int bins, ContactsK contacts) {
+inline std::vector<float> shardedContactsEf2(int T, int C, int bins, ContactsK contacts,
+                                             const std::function<void(const float*, size_t)>& save) {
   using B16 = __nv_bfloat16;
   const size_t P = (size_t)T * T;
   int lo, hi; sh::rowsOf(T, mg::RANK, lo, hi);
@@ -400,23 +401,33 @@ inline std::vector<float> shardedContactsEf2(int T, int C, int bins, ContactsK c
   const B16* zb = (const B16*)EF2_ZS->local - p0 * C; const B16* zTb = (const B16*)zTS.local - p0 * C;
   // (rows padded to 4 floats in the gathered buffer: allGather moves 16-byte pieces)
   const int rowsHere = sh::storedRows(T, mg::RANK), Tp = (T + 3) / 4 * 4;
-  mg::Shared& probsS = mg::shared("ef2.contacts", (size_t)T * Tp * 4);
-  float* probs = (float*)probsS.local;
-  const int Bn = (int)dimOf("f/distogram/weights", 1);
-  const int rb = (int)std::max<size_t>(1, ((size_t)64 << 20) / ((size_t)T * std::max(C, Bn)));    // token rows a chunk
-  float* zs = scratch<float>("dg.symRows", (size_t)rb * T * C); float* dg = scratch<float>("dg.logitRows", (size_t)rb * T * bins);
-  float* pr = scratch<float>("dg.probRows", (size_t)rb * T);
+  mg::Shared* probsS = M.has("contact_bins") ? &mg::shared("ef2.contacts", (size_t)T * Tp * 4) : nullptr;
+  float* probs = probsS ? (float*)probsS->local : nullptr;
+  const int rb = (int)std::max<size_t>(1, ((size_t)64 << 20) / ((size_t)T * std::max(C, bins)));    // token rows a chunk
+  // Once symmetrised, these rows of z^T are dead. The logits (64 or 128 floats) fit in their 256 bf16
+  // channels, so keep them there for rank 0, packed from the start and never reaching an unread row.
+  if (save && bins * 2 > C) { fprintf(stderr, "the distogram logits do not fit the transposed pair\n"); lfExit(1); }
+  float* zs = scratch<float>("dg.symRows", (size_t)rb * T * C);
+  float* block = save ? nullptr : scratch<float>("dg.logitRows", (size_t)rb * T * bins);
+  float* pr = probs ? scratch<float>("dg.probRows", (size_t)rb * T) : nullptr;
   for (int i0 = lo; i0 < lo + rowsHere; i0 += rb) {
     const int b = std::min(rb, lo + rowsHere - i0); const size_t n = (size_t)b * T, q0 = (size_t)i0 * T;
     symmetriseShareK<<<blocks(n * C), 256, 0, STREAM>>>(zb, zTb, zs, q0, n, C);
-    gemm(zs, F("distogram/weights"), dg, n, C, Bn);
-    addBias(dg, distogramBias(), n, Bn);
+    float* dg = save ? (float*)zTS.local + (q0 - p0) * bins : block;
+    gemm(zs, F("distogram/weights"), dg, n, C, bins);
+    addBias(dg, distogramBias(), n, bins);
+    if (!probs) continue;
     contacts(dg, q0, n, pr);
     CK(cudaMemcpy2DAsync(probs + (size_t)i0 * Tp, (size_t)Tp * 4, pr, (size_t)T * 4, (size_t)T * 4, b, cudaMemcpyDeviceToDevice, STREAM));
   }
-  mg::allGather(probsS, (size_t)lo * Tp * 4, (size_t)rowsHere * Tp * 4);
+  if (probsS) mg::allGather(*probsS, (size_t)lo * Tp * 4, (size_t)rowsHere * Tp * 4);
+  if (save) {
+    mg::hostFence();
+    if (mg::RANK == 0)
+      for (int r = 0; r < mg::WORLD; ++r) save(zTS.at<float>(r), (size_t)sh::storedRows(T, r) * T);
+  }
   std::vector<float> out;
-  if (mg::RANK == 0) {
+  if (probs && mg::RANK == 0) {
     out.resize(P);
     CK(cudaMemcpy2D(out.data(), (size_t)T * 4, probs, (size_t)Tp * 4, (size_t)T * 4, T, cudaMemcpyDeviceToHost));
   }
@@ -450,7 +461,6 @@ __global__ void tmRowsAtK(const float* tm, const int* asym, double* rows, int T,
 // Confidence; rank 0's is written.
 // shareKept: the trunk's share stayed on the device through the sampler (parkShareEf2's answer)
 inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int Si, const float* xDevice, bool shareKept, bool pairScores) {
-  Confidence out;
   using B16 = __nv_bfloat16;
   const int C = (int)dimOf("f/confidence/sToZ", 1), Cs = (int)dimOf("f/confidence/poolingOutput", 1);
   const size_t P = (size_t)T * T;
@@ -514,7 +524,9 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   const int nc = itm.L.nc();
   // (padded to whole 16-row shares and gathered so: a row is nc doubles, and a rank's stored rows times an odd nc is not
   // on the 16 bytes allGather moves - 117 rows of one chain at 261 tokens on 2; a share of [lo, hi) always is)
-  mg::Shared& chainS = mg::shared("ef2.cf.tmchain", (size_t)sh::padded(T) * nc * 8);
+  const size_t chainBytes = (size_t)sh::padded(T) * nc * 8;
+  mg::Shared& chainS = mg::shared("ef2.cf.tmchain", chainBytes);
+  mg::Shared* globalS = pairScores ? &mg::shared("ef2.cf.global", chainBytes) : nullptr;
   double* chainRows = (double*)chainS.local;
   int* dChainOf = itm.chainOf;
   {
@@ -539,7 +551,7 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
       paeK<<<blocks(n), 256, 0, STREAM>>>(paeL, paeD, tmD, n, pb, width, d0);
       tmRowsAtK<<<(unsigned)b, 256, 0, STREAM>>>(tmD, Idev("asym_id"), rowsD, T, i0);
       tmInterfaceK<<<blocks(n), 256, 0, STREAM>>>(paeL, tmI, n, (size_t)i0 * T, T, pb, dChainOf, nc, itm.tables);
-      if (pairScores) accumulatePairScores(out.pairChainsIptm, itm, tmD, chainRows + (size_t)i0 * nc, T, i0, b);
+      if (globalS) tmChainRowsK<<<b, 256, nc * sizeof(double), STREAM>>>(tmD, dChainOf, (double*)globalS->local, T, nc, i0);
       tmChainRowsK<<<(unsigned)b, 256, nc * sizeof(double), STREAM>>>(tmI, dChainOf, chainRows, T, nc, i0);
       CK(cudaMemcpy2DAsync(paeAll + (size_t)i0 * Tp, (size_t)Tp * 4, paeD, (size_t)T * 4, (size_t)T * 4, b, cudaMemcpyDeviceToDevice, STREAM));
     }
@@ -549,6 +561,7 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   mg::allGather(pooledS, (size_t)lo * C * 4, (size_t)rows * C * 4);
   mg::allGather(tmS, (size_t)lo * 16, (size_t)rows * 16);
   mg::allGather(chainS, (size_t)lo * nc * 8, (size_t)(hi - lo) * nc * 8);
+  if (globalS) mg::allGather(*globalS, (size_t)lo * nc * 8, (size_t)(hi - lo) * nc * 8);
   CK(cudaFree(dChainOf)); CK(cudaFree(itm.tables));
   mg::allGather(paeS, (size_t)lo * Tp * 4, (size_t)rows * Tp * 4);
   // the single and the per-atom pLDDT (confidenceHead's, on the gathered pooling) - every rank alike
@@ -562,6 +575,7 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   float* pa = scratch<float>("cf.pa", A);
   layerNorm(single, single, T, Cs, F("confidence/plddtNorm/scale"), F("confidence/plddtNorm/offset"));
   plddtAtomK<<<A, 64, 0, STREAM>>>(single, Idev("atom_to_token"), dSlot, F("confidence/plddtWeight"), pa, A, Cs, bins);
+  Confidence out;
   out.plddtAtom = download(pa, A);
   std::vector<float> mask_ = download(W("atom_mask"), A);
   out.plddtToken.assign(T, 0.f);
@@ -574,6 +588,7 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   for (int t = 0; t < T; ++t) out.plddtToken[t] /= std::max(cnt[t], 1e-6f);
   out.meanPlddt = wsum / (wtot + 1e-8);
   out.atomToken = a2t; out.atomMask = mask_;
+  if (globalS && mg::RANK == 0) out.pairChainsIptm = pairChainsIptm(itm.L, (double*)globalS->local);
   out.tmChainRows.resize((size_t)T * nc);
   CK(cudaMemcpy(out.tmChainRows.data(), chainRows, out.tmChainRows.size() * 8, cudaMemcpyDeviceToHost));
   out.pae.resize(P);

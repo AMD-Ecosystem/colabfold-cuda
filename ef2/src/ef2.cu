@@ -24,6 +24,12 @@ __global__ void gatherStateK(const float* x, const int* tokenToRow, float* out, 
   out[((size_t)token * states + k) * C + c] = r < 0 ? 0.f : x[(size_t)r * C + c];
 }
 
+// One draw per ESM-C row, identical on every rank. Keep BOS, PAD and EOS (0, 1, 2) and the input ids intact.
+__global__ void maskLmK(const int* ids, int* masked, int rows, float p, uint64_t seed) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < rows) masked[i] = ids[i] > 2 && uniform01(seed, 0x4c4d, i) < p ? 32 : ids[i];
+}
+
 // a synthetic input of T tokens and A atoms (what export_input.mjs writes, its values arbitrary but
 // valid: one chain of alanines, A / T atoms a token), in /dev/shm, for --warm
 static std::string writeWarmInput(int T, int A) {
@@ -111,9 +117,9 @@ static int foldInput(const Opts& o, bool warm) {
     sampler.sMax = M.meta("meta/samplerSigmaMax"); sampler.maxSigma = M.meta("meta/samplerMaxSigma");
   }
   InferenceOptions opts = o.options;
-  if (!warm && opts.requested()) {
-    if (mg::WORLD > 1 || !oracle.empty()) {
-      fprintf(stderr, "inference overrides and array outputs require a single GPU without --oracle\n");
+  if (!warm && opts.overrides()) {
+    if (!oracle.empty()) {
+      fprintf(stderr, "--oracle fixes the language model and MSA draws: no inference overrides\n");
       return 1;
     }
     if ((opts.msaDepth || opts.msaMask >= 0) && !hasMsaEncoder()) {
@@ -124,10 +130,6 @@ static int foldInput(const Opts& o, bool warm) {
       fprintf(stderr, "--lm-dropout requires a released model with the language-model recycle\n");
       return 1;
     }
-  }
-  if (!warm && opts.distogram && !M.has("contact_bins")) {
-    fprintf(stderr, "--distogram-logits requires input features with contact_bins\n");
-    return 1;
   }
   if (opts.lmDropout < 0) opts.lmDropout = EF2_FOLD_LM_DROPOUT;
   if (hasMsaEncoder() && !opts.msaDepth) opts.msaDepth = (int)M.meta("meta/msaMaxDepth");
@@ -237,24 +239,18 @@ static int foldInput(const Opts& o, bool warm) {
     say("tower back on the device in %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     t0 = std::chrono::steady_clock::now();
   }
-  // ESM-C vocabulary: keep BOS, PAD and EOS (0, 1, 2), mask residues with token 32.
-  // Use a separate random stream so masking never advances the sampler.
-  int* masked = nullptr;
+  const int* ids = Idev("lm/ids");
   if (!warm && opts.lmMask > 0 && e.rows) {
-    std::mt19937_64 rng(seed);
-    std::bernoulli_distribution mask(opts.lmMask);
-    const int* ids = M.i("lm/ids");
-    std::vector<int> tokens(ids, ids + e.rows);
-    for (int& id : tokens) if (id > 2 && mask(rng)) id = 32;
-    masked = upload(tokens.data(), tokens.size());
+    int* masked = scratch<int>("shim.masked", e.rows);
+    maskLmK<<<blocks(e.rows), 256, 0, STREAM>>>(ids, masked, e.rows, opts.lmMask, seed);
+    ids = masked;
   }
-  languageModel(e, masked ? masked : Idev("lm/ids"), Idev("lm/sequence_id"), Idev("lm/token_to_row"), T, lmZ,
+  languageModel(e, ids, Idev("lm/sequence_id"), Idev("lm/token_to_row"), T, lmZ,
                 [&](int k, const float* x) {
                   if (check) gatherStateK<<<blocks((size_t)T * e.model), 256, 0, STREAM>>>(x, Idev("lm/token_to_row"),
                                                                                          hidden, T, states, k, e.model);
                 });
   CK(cudaStreamSynchronize(STREAM));
-  if (masked) CK(cudaFree(masked));
   say("language model %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   // the resident tower is idle until the next fold: on a card without room beside it for the trunk's three pairs
   // (z_init, z and the injection) it leaves the device, and the next fold reads it back (1,500 tokens on a T4 ran out
@@ -381,59 +377,70 @@ static int foldInput(const Opts& o, bool warm) {
   // under each pair's threshold, the bins the exporter counted) - for the confidences file, and with
   // --frames tapped to the page before the sampler runs, as the page shows its own
   std::vector<float> contacts;
-  if (!warm && M.has("contact_bins")) {
-    int bins = (int)M.meta("meta/distogramBins");
-    if ((int)M.meta("meta/contactBinsFor") != bins) {
+  const bool haveBins = M.has("contact_bins");
+  if (!warm && (haveBins || opts.distogram)) {
+    const int bins = (int)dimOf("f/distogram/weights", 1);
+    if (haveBins && (int)M.meta("meta/contactBinsFor") != bins) {
       fprintf(stderr, "the input's contact bins were counted for a %d-bin distogram and this one has %d\n",
               (int)M.meta("meta/contactBinsFor"), bins);
       return 1;
     }
     size_t P = (size_t)T * T;
-    const std::string path = confidenceStem(out) + "_distogram_logits.npy";
-    FILE* logits = opts.distogram ? openNpy(path, {(size_t)T, (size_t)T, (size_t)bins}) : nullptr;
-    // All three projections visit contiguous pair positions in row-major order.
-    auto save = [&](const float* dg, size_t n) {
-      if (!logits) return;
-      auto data = download(dg, n * bins);
-      if (fwrite(data.data(), sizeof(float), data.size(), logits) != data.size()) {
-        fprintf(stderr, "cannot write %s\n", path.c_str()); lfExit(1);
-      }
-    };
+    // The projection already visits the pairs in order. On several GPUs rank 0 reads each share in turn.
+    std::string path;
+    FILE* logits = nullptr;
+    std::vector<float> block;
+    std::function<void(const float*, size_t)> save;
+    if (opts.distogram) {
+      path = confidenceStem(out) + "_distogram_logits.npy";
+      if (mg::RANK == 0) logits = openNpy(path, {(size_t)T, (size_t)T, (size_t)bins});
+      save = [&](const float* dg, size_t n) {
+        CK(cudaStreamSynchronize(STREAM));
+        const size_t chunk = 2 << 20;     // at most 8 MiB on the host, even for a whole share
+        for (size_t i = 0; i < n * bins; i += chunk) {
+          block.resize(std::min(chunk, n * bins - i));
+          CK(cudaMemcpy(block.data(), dg + i, block.size() * sizeof(float), cudaMemcpyDefault));
+          if (fwrite(block.data(), sizeof(float), block.size(), logits) != block.size()) {
+            fprintf(stderr, "cannot write %s\n", path.c_str()); lfExit(1);
+          }
+        }
+      };
+    }
     if (EF2_ZS) {                                 // (several GPUs: each rank's rows, all-gathered - mgtrunk.cuh)
       contacts = shardedContactsEf2(T, C, bins, [&](const float* dg, size_t p0, size_t n, float* out) {
-        save(dg, n);
         contactsK<<<blocks(n), 256, 0, STREAM>>>(dg, Idev("contact_bins") + p0, out, n, bins);
-      });
+      }, save);
     } else {
-    float* probs = scratch<float>("dg.contacts", P);
+    float* probs = haveBins ? scratch<float>("dg.contacts", P) : nullptr;
+    auto takeLogits = [&](const float* dg, size_t p0, size_t n) {
+      if (probs) contactsK<<<blocks(n), 256, 0, STREAM>>>(dg, Idev("contact_bins") + p0, probs + p0, n, bins);
+      if (save) save(dg, n);
+    };
     if (tight || EF2_Z16) {
       // on a card short of room a block of pair positions at a time: z + z^T, the projection, the contact mass -
       // never the symmetrised pair (5.9 GB at 2400 tokens) or the logits (2.95 GB) whole; the same arithmetic
-      int Bn = (int)dimOf("f/distogram/weights", 1);
-      size_t per = std::max<size_t>(1, std::min(P, ((size_t)64 << 20) / std::max(C, Bn)));
+      size_t per = std::max<size_t>(1, std::min(P, ((size_t)64 << 20) / std::max(C, bins)));
       float* zs = scratch<float>("dg.symRows", per * C); float* dg = scratch<float>("dg.logitRows", per * bins);
       for (size_t p0 = 0; p0 < P; p0 += per) {
         size_t n = std::min(per, P - p0);
         symmetriseRowsK<<<blocks(n * C), 256, 0, STREAM>>>(z, zs, p0, n, T, C, EF2_Z16);
-        gemm(zs, F("distogram/weights"), dg, n, C, Bn);
-        addBias(dg, distogramBias(), n, Bn);
-        save(dg, n);
-        contactsK<<<blocks(n), 256, 0, STREAM>>>(dg, Idev("contact_bins") + p0, probs + p0, n, bins);
+        gemm(zs, F("distogram/weights"), dg, n, C, bins);
+        addBias(dg, distogramBias(), n, bins);
+        takeLogits(dg, p0, n);
       }
     } else {
       float* dg = scratch<float>("dg.logits", P * bins);
       distogram(z, T, C, dg);
-      save(dg, P);
-      contactsK<<<blocks(P), 256, 0, STREAM>>>(dg, Idev("contact_bins"), probs, P, bins);
+      takeLogits(dg, 0, P);
     }
-    if (!FRAMES_DIR.empty()) {
+    if (probs && !FRAMES_DIR.empty()) {
       TAP().reserve(1, P);
       unsigned char* bytes = scratch<unsigned char>("dg.contacts8", P);
       quantiseK<<<blocks(P), 256, 0, STREAM>>>(probs, bytes, P, 1.f / 255);
       std::string path = FRAMES_DIR + "/contacts-00-of-01.u8";
       TAP().offer({{bytes, P}}, [path, P](const char* host, const std::vector<size_t>&) { writeWhole(path, host, P); });
     }
-    contacts = download(probs, P);
+    if (probs) contacts = download(probs, P);
     }
     if (logits) closeNpy(logits, path);
     if (tight) releaseScratch();
@@ -773,8 +780,7 @@ int main(int argc, char** argv) {
     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: the trunk across several GPUs (before any CUDA call)
     if (world > 1)
       for (int i = 1; i < argc; ++i)
-        if (InferenceOptions{}.flag(argv[i]) || !strncmp(argv[i], "--serve", 7) ||
-            !strncmp(argv[i], "--warm", 6) || !strncmp(argv[i], "--frames", 8)) {
+        if (!strncmp(argv[i], "--serve", 7) || !strncmp(argv[i], "--warm", 6) || !strncmp(argv[i], "--frames", 8)) {
           fprintf(stderr, "several GPUs fold one job at a time: no %s\n", argv[i]); return 1;
         }
     mg::launch(world);

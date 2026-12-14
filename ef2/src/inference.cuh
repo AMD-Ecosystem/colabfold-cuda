@@ -13,8 +13,8 @@ struct InferenceOptions {
   int msaDepth = 0;
   bool distogram = false, scores = false;
 
-  bool requested() const {
-    return lmMask > 0 || lmDropout >= 0 || msaMask >= 0 || msaDepth || distogram || scores;
+  bool overrides() const {
+    return lmMask > 0 || lmDropout >= 0 || msaMask >= 0 || msaDepth;
   }
 
   // Same convention as samplerFlag: consumed, unknown, invalid.
@@ -47,7 +47,7 @@ struct InferenceOptions {
 };
 
 inline void inferenceHelp() {
-  printf("\nESMFold2 inference options (one GPU):\n"
+  printf("\nESMFold2 inference options:\n"
          "  --lm-mask-pct=P          mask residue tokens before ESM-C (default 0)\n"
          "  --lm-dropout=P           pair dropout per pass (released models, default 0.3)\n"
          "  --msa-max-depth=N        rows drawn per pass including the query (full models)\n"

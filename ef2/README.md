@@ -127,12 +127,15 @@ Advanced options:
 | `--mem` | prints the device memory in use at each phase, and the largest scratch buffers |
 | `--profile` | prints the trunk's busiest kernels and the start-up's times (needs CUPTI) |
 
-### Single-GPU inference options
+### Inference options
 
-The following flags apply to one fold, every entry of a `--batch` command, or an individual
-resident server request. Set them on the batch command line. The shared batch file parser
-does not accept them on individual lines. They are unavailable with multiple GPUs or `--oracle`.
-Probabilities are fractions from 0 to 1 and use the fold's `--seed`.
+The draw and output flags work for a single fold on one GPU or across `--gpus=N`.
+On one GPU, a resident server accepts them per request. For `--batch`, set them on
+the command line for the entire batch.
+
+The draws use the fold's `--seed`. Probabilities range from 0 to 1, so `--lm-mask-pct=0.1`
+masks each residue with a 10% probability. An `--oracle` check fixes the draws and
+still accepts the output flags.
 
 | flag | default | effect |
 |---|---|---|
@@ -149,8 +152,8 @@ For `--out=fold.pdb`:
 
 | file | |
 |---|---|
-| `fold.pdb` | the structure; B-factors are pLDDT |
-| `fold_confidences.json` | per-atom pLDDT, the PAE matrix, contact probabilities, token chain/residue ids - AlphaFold 3's layout |
+| `fold.pdb` | the structure with per-atom pLDDT in the B-factor field |
+| `fold_confidences.json` | per-token pLDDT (0–100), the PAE matrix, contact probabilities and token chain/residue ids in AlphaFold 3's layout |
 | `fold_summary_confidences.json` | pTM, ipTM (complexes), mean pLDDT |
 
 ### Optional NumPy arrays
@@ -160,22 +163,23 @@ For `--out=fold.pdb`:
 ```
 
 Both flags preserve the structure, JSON and frame outputs. Arrays are C-order float32.
-T counts tokens and K counts chains in order of first appearance.
+T counts tokens and K counts chains in the same order as the summary JSON (ascending `asym_id`).
 
 | flag | additional files for `fold.cif` or `fold.pdb` |
 |---|---|
 | `--distogram-logits` | `fold_distogram_logits.npy` (T, T, bins), before softmax. The released models use 64 bins and the 300M and 600M models use 128. |
 | `--confidence-arrays` | `fold_plddt.npy` (T,) on the 0–1 scale, `fold_pae.npy` (T, T) in Å, scalar `fold_ptm.npy` and `fold_iptm.npy` (0 for a single chain), and `fold_pair_chains_iptm.npy` (K, K). |
 
-The directional score at [c, a] takes the mean TM term over tokens of chain c, then the
-maximum over anchors in chain a. It uses the full input length for d0, including on the diagonal.
-The summary JSON keeps its existing AF3 interface scoring convention.
+The directional score `pair_chains_iptm[c, a]` takes the mean TM term over tokens of chain c,
+then the maximum over anchors in chain a. It uses the full input length for d0, including on
+the diagonal. The summary JSON keeps AF3's symmetric `chain_pair_iptm` scores.
 
 Logits take 4 × T² × bins bytes plus a small header (1 GiB at T = 2048 with 64 bins).
-Large folds write one chunk at a time. Precomputed inputs need `contact_bins` from the featuriser.
+The writer stages at most 8 MiB at a time. On several GPUs, rank 0 writes each rank's rows in order.
 
-Run `python3 ef2/check_inference.py` with NumPy to check the exports and resident server.
-Add `--full` to exercise the released `ef2` model and its MSA encoder.
+Run `python3 ef2/check_inference.py` with NumPy to check the exports, batch and resident server.
+Add `--full` for the released `ef2` model and its MSA encoder, and `--gpus=2` for sharded folds.
+The batch and server checks always run on one GPU.
 
 ### Watching a fold
 
