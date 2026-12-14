@@ -114,6 +114,11 @@ REFUSALS = [
      "must match absolute coordinate conditioning"),
     ('{"input":"../../../fixtures/rcsb/6mrr.cif.zst","contig":"A1-20, 8-8, A29-68","conditions":'
      '{"C_CRDGRP":{"1":[{"select":"sel(\'A/*/[29-45]\')"}]}}}', "needs finite live coordinates"),
+    # (upstream's UnindexFlaggedTokens assert: a ligand or ion cannot be unindexed - 1PRW's calcium; the same job
+    # with C_IDX left out builds, upstream's and this port's)
+    ('{"input":"../../../fixtures/rcsb/1prw.cif.zst","contig":"A5-75, /0, B377","conditions":'
+     '{"C_CRD":{"true":[{"select":"sel(\'B\')"}]},"C_IDX":{"false":[{"select":"sel(\'B\')","group":"g"}]}}}',
+     "Cannot unindex non-polymers"),
 ]
 
 
