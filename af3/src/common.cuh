@@ -105,12 +105,17 @@ struct ProcessSettings {
 };
 inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)
 inline const ProcessSettings& proc() { return processSettingsHeld(); }
-// Both taken out of argv (argc and argv rewritten), whichever port's command line it is.
-inline void processSettings(int& argc, char** argv) {
+// Both taken out of argv (argc and argv rewritten), whichever port's command line it is. fp8ByDefault false: a port
+// whose FP8 forms are off unless asked for (BioEmu2: its FP8 is the trunk's, which every sample of a job is conditioned
+// on, so its error moves the whole ensemble - issue #19), and --fp8 asks; --no-fp8 is then the default, still accepted.
+// Every other port leaves --fp8 in argv, where its parser refuses it by name.
+inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
   ProcessSettings& s = processSettingsHeld();
+  s.noFp8 = !fp8ByDefault;
   int kept = 1;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--no-fp8")) s.noFp8 = true;
+    else if (!fp8ByDefault && !strcmp(argv[i], "--fp8")) s.noFp8 = false;
     else if (!strcmp(argv[i], "--mem")) s.mem = true;
     else argv[kept++] = argv[i];
   }

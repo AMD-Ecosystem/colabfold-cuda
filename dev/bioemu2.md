@@ -103,7 +103,7 @@ under `--weights-dir=<dir>`. `./cf-bioemu2 --help` lists every flag.
 | `--step-scale=S` | the mode's | |
 | `--passes=N` | 4 | trunk passes |
 | `--exact` | off | float32 throughout - the oracle's arm; the default is the fast path (f16/bf16 tensor cores; `--fast` is still accepted) |
-| `--no-fp8` | off | on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them |
+| `--fp8` | off | on a card with FP8 tensor instructions (compute capability 8.9 on), the trunk's FP8 forms (ef2's e4m3 triangle); `--no-fp8`, the default, still accepted |
 | `--mem` | off | device memory in use at each phase, and the largest scratch buffers |
 | `--sampler=edm\|edm_gd\|edm_fk\|edm_fkc` | edm | the vendor's samplers; the steered three read the input's steering tables, which the featuriser writes when one is chosen (not with a propagation) |
 | `--potentials=<yaml>` | the vendor's | steering potentials, as the vendor's flag |
@@ -141,3 +141,28 @@ CA reader took both altlocs too, so the crystal also gave 71 CAs and the two agr
 accuracy figure for BioEmu2 before this date - this port's 2.78-3.04 A and af3-any-model's 2.88-3.20 A - is that
 71-mer's. The fixtures carry the real 68-residue sequence now, the gate keeps altloc A only, and the baseline was
 re-recorded: 1.55-1.57 A (mean 1.56). The timings were taken on the real 68-mer and are unaffected.
+
+## FP8 off by default (issue #19, 2026-12-14)
+
+BioEmu2's only FP8 is its trunk's: the pair track borrows ESMFold2's fused 256-channel triangle, whose FP8 form stores
+the operands a, b and the output gate in e4m3 unscaled and runs the input kernel on e4m3 MMAs (ESMFold2's FP8
+transition needs a bf16 pair and BioEmu2's is float32, so it never runs). The trunk runs once a job and every sample
+is conditioned on it, so its error is shared: it moves the ensemble, which a thresholded population picks up where
+one structure does not. A user's L40S read a docked fraction of 97.0% with --exact and --no-fp8 and 60.0% with FP8,
+76 of 200 paired samples crossing the 4 A cut.
+
+Measured, 5CAJ (261 tokens, fixtures/5caj-a.a3m), equilibrium, 200 steps, samples paired by seed against --exact on
+the same card (the L4's float32 samples are bit-identical to this A100's):
+
+| arm | median | p90 | max | trunk | sampler |
+|---|---|---|---|---|---|
+| L4 --no-fp8 | 0.014 A | 0.047 | 0.052 | 4.52 s | 43.0 s |
+| L4 FP8 | 0.268 A | 0.761 | 1.136 | 4.12 s | 42.9 s |
+| A100, the 16-bit path | 0.013 A | 0.035 | 0.063 | | |
+| A100, e4m3 round trip of a, b and gate emulated (24 samples) | 0.085 A | 0.363 | 0.634 | | |
+
+(the float32 ensemble's own sample-to-sample spread: 1.55 A). No defect found: the e4m3 operands' range is ESMFold2's
+(a third below e4m3's smallest normal, about 1e-6 of them above 448, max 1,056; round-trip relRMS 0.027), the null
+pair mask and the incoming direction's transposed gate (t2Row) are handled. The emulation gives a third of the real
+shift; the rest is presumably the input kernel's e4m3 MMAs, not isolated. FP8 is worth 0.5 s of a 47 s job, so it is
+off unless --fp8.

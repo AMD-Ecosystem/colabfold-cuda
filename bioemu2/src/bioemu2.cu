@@ -592,7 +592,10 @@ static int foldMain(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
-  processSettings(argc, argv);  // (the process's own flags, out of argv: af3/src/common.cuh)
+  // (the process's own flags, out of argv: af3/src/common.cuh) - FP8 off unless --fp8: on an L4, 16 equilibrium
+  // samples of 5CAJ paired with --exact moved a median 0.268 A (max 1.136) with it and 0.014 A without, for 0.5 s of a
+  // 47 s job (dev/bioemu2.md, issue #19)
+  processSettings(argc, argv, false);
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("bioemu2", argc, argv, foldMain);
   return foldMain(argc, argv);
 }
