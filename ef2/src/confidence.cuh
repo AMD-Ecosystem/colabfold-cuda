@@ -334,11 +334,29 @@ __global__ void tmChainRowsK(const float* tm, const int* chainOf, double* out, i
 }
 // `tmChainRows`: [T][chains] - each anchor's TM terms summed over each chain (tmChainRowsK), which every chain-level pTM
 // and ipTM is a max-of-means over. `atomToken`/`atomMask`: for each chain's mean pLDDT
-struct Confidence { std::vector<float> plddtAtom, plddtToken, pae, atomMask; std::vector<double> tmChainRows; std::vector<int> atomToken; double ptm, iptm, meanPlddt; };
+struct Confidence { std::vector<float> plddtAtom, plddtToken, pae, atomMask, pairChainsIptm; std::vector<double> tmChainRows; std::vector<int> atomToken; double ptm, iptm, meanPlddt; };
+
+// ESMFold2's directional score uses the global d0, including for same-chain
+// pairs. Reuse the interface sums' scratch before computing the JSON scores.
+inline void accumulatePairScores(std::vector<float>& scores, const InterfaceTm& it, const float* tm,
+                                 double* scratchRows, int T, int first, int rows) {
+  const int nc = it.L.nc();
+  if (scores.empty()) scores.resize((size_t)nc * nc);
+  tmChainRowsK<<<rows, 256, nc * sizeof(double), STREAM>>>(tm, it.chainOf, scratchRows, T, nc, 0);
+  std::vector<double> sums((size_t)rows * nc);
+  CK(cudaMemcpy(sums.data(), scratchRows, sums.size() * sizeof(double), cudaMemcpyDeviceToHost));
+  for (int r = 0; r < rows; ++r) {
+    const int anchor = it.L.of[first + r];
+    for (int c = 0; c < nc; ++c) {
+      float& score = scores[(size_t)c * nc + anchor];
+      score = std::max(score, (float)(sums[(size_t)r * nc + c] / it.L.count[c]));
+    }
+  }
+}
 
 // consume: the trunk's z is read by nothing after this call - on a card short of room the head then works in it
 inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float* sInputs, int Si, const float* xDevice,
-                                 bool check, bool consume = false, __nv_bfloat16* z16Kept = nullptr) {
+                                 bool check, bool consume = false, __nv_bfloat16* z16Kept = nullptr, bool pairScores = false) {
   // z16Kept: EF2_Z16's trunk pair, kept on the device through the sampler (ef2.cu, where there was the room) - the
   // head builds its own pair over it in place; null where it is parked in PARK_HOST
   int C = (int)dimOf("f/confidence/sToZ", 1), Cs = (int)dimOf("f/confidence/poolingOutput", 1);
@@ -551,6 +569,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     float* tmI = scratch<float>("cf.tmInterface", P);
     tmInterfaceK<<<blocks(P), 256, 0, STREAM>>>(paeL, tmI, P, 0, T, pb, it.chainOf, nc, it.tables);
     double* dRows = scratch<double>("cf.tmChainRows", (size_t)T * nc);
+    if (pairScores) accumulatePairScores(out.pairChainsIptm, it, tmD, dRows, T, 0, T);
     tmChainRowsK<<<T, 256, nc * sizeof(double), STREAM>>>(tmI, it.chainOf, dRows, T, nc, 0);
     out.tmChainRows.resize((size_t)T * nc);
     CK(cudaMemcpy(out.tmChainRows.data(), dRows, out.tmChainRows.size() * 8, cudaMemcpyDeviceToHost));
@@ -575,9 +594,12 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
 // takes all three ports: <stem>_confidences.json - the expected PAE, token_plddts (the head's own pooling
 // of its atoms), the token layout (chain letters from asym_id, residue numbers from residue_index) - and
 // <stem>_summary_confidences.json (pTM, ipTM for a complex, mean pLDDT). Atom pLDDTs are the PDB's B factors.
+inline std::string confidenceStem(const std::string& pdb) {
+  return pdb.size() > 4 && (pdb.substr(pdb.size() - 4) == ".pdb" || cifPath(pdb))
+           ? pdb.substr(0, pdb.size() - 4) : pdb;
+}
 inline void writeConfidences(const std::string& pdb, int T, const Confidence& conf, const std::vector<float>& contacts = {}) {
-  std::string stem = pdb.size() > 4 && (pdb.substr(pdb.size() - 4) == ".pdb" || cifPath(pdb))
-                       ? pdb.substr(0, pdb.size() - 4) : pdb;
+  const std::string stem = confidenceStem(pdb);
   std::vector<int> asym(T), res(T);
   CK(cudaMemcpy(asym.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
   CK(cudaMemcpy(res.data(), Idev("residue_index"), T * 4, cudaMemcpyDeviceToHost));
@@ -634,6 +656,13 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
     for (int a = 0; a < (int)v.size(); ++a) { if (a) fprintf(g, ", "); num(g, v[a]); }
     fprintf(g, "], ");
   };
+  if (!conf.pairChainsIptm.empty()) {
+    writeNpy(stem + "_plddt.npy", conf.plddtToken, {(size_t)T});
+    writeNpy(stem + "_pae.npy", conf.pae, {(size_t)T, (size_t)T});
+    writeNpy(stem + "_ptm.npy", {(float)conf.ptm}, {});
+    writeNpy(stem + "_iptm.npy", {(float)conf.iptm}, {});
+    writeNpy(stem + "_pair_chains_iptm.npy", conf.pairChainsIptm, {(size_t)nc, (size_t)nc});
+  }
   f = openOut(stem + "_summary_confidences.json", "w");
   fprintf(f, "{");
   {

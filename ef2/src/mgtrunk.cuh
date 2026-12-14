@@ -5,6 +5,7 @@
 // whole), the recycle and the streamed z_init are row-local, the transition runs on the rank's own rows, and only the
 // triangles exchange. After the last pass the pair goes onto rank 0, which folds on alone as one GPU does (the others
 // leave): the trunk is the fold's time and, on one card, its memory.
+#include "inference.cuh"
 #include "trunk.cuh"
 #include "msa.cuh"
 #include "../../af3/src/multigpu.cuh"
@@ -150,7 +151,7 @@ inline void msaPairWeightedAveragingShare(const float* m, const __nv_bfloat16* p
 }
 // z_init through the encoder on this rank's rows, in the shared buffer eS (the injection's, free at a pass's start); the
 // result left in this rank's pinned host buffer (EF2_ZI_HOST)
-inline void shardedMsaEncodeEf2(mg::Shared& eS, int T, int C, uint64_t seed, int pass) {
+inline void shardedMsaEncodeEf2(mg::Shared& eS, int T, int C, uint64_t seed, int pass, const InferenceOptions& opts) {
   using B16 = __nv_bfloat16;
   int lo, hi; sh::rowsOf(T, mg::RANK, lo, hi);
   const int rowsN = sh::storedRows(T, mg::RANK);
@@ -165,7 +166,7 @@ inline void shardedMsaEncodeEf2(mg::Shared& eS, int T, int C, uint64_t seed, int
     zInitAddRowsK<<<blocks(cells * C), 256, 0, STREAM>>>(el - off, zs.rows, zs.cols, relIdx(), BONDS,
                                                          F("featuriser/tokenBonds"), (const float*)nullptr, T, C, (size_t)i0 * T, cells);
   }
-  MsaDraw dr = msaDraw(T, seed, false, pass);
+  MsaDraw dr = msaDraw(T, seed, false, pass, opts.msaDepth, opts.msaMask);
   const int S = dr.S; const size_t R = (size_t)S * T;
   int* rowsD = scratch<int>("msak.rows", R); float* delD = scratch<float>("msak.del", R); float* maskD = scratch<float>("msak.mask", R);
   CK(cudaMemcpyAsync(rowsD, dr.rows.data(), R * 4, cudaMemcpyHostToDevice, STREAM));
@@ -214,14 +215,14 @@ inline void shardedMsaEncodeEf2(mg::Shared& eS, int T, int C, uint64_t seed, int
 // (the injection a share only from a pass's start to its decay update - the trunk's blocks run beside z alone - and, where
 // every rank cannot hold the triangle's whole form beside the two, z in pinned host memory while the language model's
 // blocks run on the injection: three shares a rank, 30.6 GB each at 21,874 tokens on 8, do not fit 80 GB)
-inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed) {
+inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed, const InferenceOptions& opts) {
   using B16 = __nv_bfloat16;
   int lo, hi; sh::rowsOf(T, mg::RANK, lo, hi);
   const int rows = sh::storedRows(T, mg::RANK);
   const size_t held = (size_t)rows * T, off = (size_t)lo * T * C;
   const ZInitStream& zs = ZINIT_STREAM;
   if (zs.P != C) { fprintf(stderr, "the parcae recycle injects the language model's pair: %d channels, the trunk's %d\n", zs.P, C); lfExit(1); }
-  const float p = EF2_FOLD_LM_DROPOUT;          // (biohub fold()'s, trunk.cuh)
+  const float p = opts.lmDropout;
   const int blocksN = (int)M.meta("meta/blocks"), lmBlocks = (int)M.meta("meta/lmEncoderBlocks"),
             codaBlocks = (int)M.meta("meta/codaBlocks");
   const size_t shareBytes = mg::sharedBuffers().at("sh.z").bytes, heldBytes = held * C * 2;
@@ -233,7 +234,7 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed) {
   // the full model: the alignment encoder's pair, made before the first pass (and every pass, where the alignment is
   // deeper than a draw - each pass's own rows, as EF2_PASS_MSA on one GPU) and added into the injection from host memory
   const bool msa = hasMsaEncoder();
-  const bool msaEveryPass = msa && (int)M.meta("meta/msa_depth") > (int)M.meta("meta/msaMaxDepth");
+  const bool msaEveryPass = msa && (int)M.meta("meta/msa_depth") > opts.msaDepth;
   for (int loop = 0; loop < loops; ++loop) {
     size_t f = 0, t = 0; CK(cudaMemGetInfo(&f, &t));
     const bool park = !mg::everyRankHas(shareBytes + sh::wholeFormBytes(T, C, 2) + t / 16);
@@ -243,7 +244,7 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed) {
     }
     mg::Shared& iS = mg::shared("sh.inj", shareBytes);
     B16* il = (B16*)iS.local;
-    if (msa && (loop == 0 || msaEveryPass)) shardedMsaEncodeEf2(iS, T, C, seed, loop);
+    if (msa && (loop == 0 || msaEveryPass)) shardedMsaEncodeEf2(iS, T, C, seed, loop, opts);
     // 🔴 ASKED FOR EVERY PASS, NEVER HELD ACROSS THE BLOCKS: zi. is a shared scratch family, so its slot is the other
     // modules' too, and one of them growing it frees these bytes - a pointer kept from the pass before writes into
     // whatever the pool gave them next (a cached bf16 weight: 1BRS on 2 ranks folded to NaN)
@@ -296,7 +297,7 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed) {
 }
 
 // the trunk on this rank's rows: returns them bf16, indexed by the global pair (EF2_ZS the buffer)
-inline float* shardedTrunkEf2(int T, int C, int loops, uint64_t seed = 0) {
+inline float* shardedTrunkEf2(int T, int C, int loops, uint64_t seed, const InferenceOptions& opts) {
   using B16 = __nv_bfloat16;
   sh::WNAME = ef2WeightName;
   const size_t P = (size_t)T * T;
@@ -314,7 +315,7 @@ inline float* shardedTrunkEf2(int T, int C, int loops, uint64_t seed = 0) {
   const int bi = lmPairBlock(T, zs.P);
   const int blocksN = (int)M.meta("meta/blocks");
   if (parcaeRecycle()) {                       // (the released models' own loop: sh.z may be made anew in it)
-    shardedParcaeEf2(T, C, loops, seed);
+    shardedParcaeEf2(T, C, loops, seed, opts);
     mg::release({ "sh.tp", "sh.tsa", "sh.tsb", "sh.bias", "sh.bg", "sh.zTc" }, mg::FREE);
     releaseScratch(); trimPool();
     EF2_ZS = &mg::sharedBuffers().at("sh.z");
@@ -448,7 +449,8 @@ __global__ void tmRowsAtK(const float* tm, const int* asym, double* rows, int T,
 // pooling, the PAE and the pTM rows come off each rank's rows and are all-gathered. Every rank returns the same
 // Confidence; rank 0's is written.
 // shareKept: the trunk's share stayed on the device through the sampler (parkShareEf2's answer)
-inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int Si, const float* xDevice, bool shareKept) {
+inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int Si, const float* xDevice, bool shareKept, bool pairScores) {
+  Confidence out;
   using B16 = __nv_bfloat16;
   const int C = (int)dimOf("f/confidence/sToZ", 1), Cs = (int)dimOf("f/confidence/poolingOutput", 1);
   const size_t P = (size_t)T * T;
@@ -537,6 +539,7 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
       paeK<<<blocks(n), 256, 0, STREAM>>>(paeL, paeD, tmD, n, pb, width, d0);
       tmRowsAtK<<<(unsigned)b, 256, 0, STREAM>>>(tmD, Idev("asym_id"), rowsD, T, i0);
       tmInterfaceK<<<blocks(n), 256, 0, STREAM>>>(paeL, tmI, n, (size_t)i0 * T, T, pb, dChainOf, nc, itm.tables);
+      if (pairScores) accumulatePairScores(out.pairChainsIptm, itm, tmD, chainRows + (size_t)i0 * nc, T, i0, b);
       tmChainRowsK<<<(unsigned)b, 256, nc * sizeof(double), STREAM>>>(tmI, dChainOf, chainRows, T, nc, i0);
       CK(cudaMemcpy2DAsync(paeAll + (size_t)i0 * Tp, (size_t)Tp * 4, paeD, (size_t)T * 4, (size_t)T * 4, b, cudaMemcpyDeviceToDevice, STREAM));
     }
@@ -559,7 +562,6 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   float* pa = scratch<float>("cf.pa", A);
   layerNorm(single, single, T, Cs, F("confidence/plddtNorm/scale"), F("confidence/plddtNorm/offset"));
   plddtAtomK<<<A, 64, 0, STREAM>>>(single, Idev("atom_to_token"), dSlot, F("confidence/plddtWeight"), pa, A, Cs, bins);
-  Confidence out;
   out.plddtAtom = download(pa, A);
   std::vector<float> mask_ = download(W("atom_mask"), A);
   out.plddtToken.assign(T, 0.f);

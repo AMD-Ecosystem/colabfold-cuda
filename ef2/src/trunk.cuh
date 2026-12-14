@@ -870,7 +870,7 @@ static std::function<void(float*, int)> EF2_PASS_MSA;
 // deterministic: no random draw (grad/test_ef2trunk.cu's comparison against af3-any-model; a fold never sets it)
 inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops, bool check,
                          const float* lmZ = nullptr, uint64_t seed = 0, const float* lmHost = nullptr,
-                         bool deterministic = false) {
+                         bool deterministic = false, float lmDropout = EF2_FOLD_LM_DROPOUT) {
   size_t P = (size_t)T * T;
   float* mask = scratch<float>("trunk.mask", P);
   fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);      // every token is real (the token mask is all ones)
@@ -883,7 +883,7 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
     if (!zInitP || (!lmZ && !lmHost)) { fprintf(stderr, "the parcae recycle needs z_init and the language model's pair whole\n"); lfExit(1); }
     // deterministic: no dropout and a zero initial state - af3-any-model's reading (its recycle starts from zeros),
     // and with its LM_PAIR_DROPOUT set to 0 a fold the two can compare tensor for tensor
-    const float p = deterministic ? 0.f : EF2_FOLD_LM_DROPOUT;
+    const float p = deterministic ? 0.f : lmDropout;
     const int blocksN = (int)M.meta("meta/blocks"), lmBlocks = (int)M.meta("meta/lmEncoderBlocks"),
               codaBlocks = (int)M.meta("meta/codaBlocks");
     if (deterministic) CK(cudaMemsetAsync(z, 0, P * C * 4, STREAM));

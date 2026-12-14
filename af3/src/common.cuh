@@ -551,20 +551,27 @@ struct Segment { const float* data; size_t bytes; float* device; std::map<std::s
                  std::vector<std::vector<float>> consts;   // (a map's `c` lines, kind 8)
                };
 // A float32 array as a NumPy .npy file (format 1.0: magic, header dict padded to 64 bytes, data)
-inline void writeNpy(const std::string& path, const std::vector<float>& data, const std::vector<size_t>& shape) {
+inline FILE* openNpy(const std::string& path, const std::vector<size_t>& shape) {
   std::string dims;
   for (size_t k = 0; k < shape.size(); ++k) dims += std::to_string(shape[k]) + (shape.size() == 1 || k + 1 < shape.size() ? "," : "");
   std::string header = "{'descr': '<f4', 'fortran_order': False, 'shape': (" + dims + "), }";
   size_t total = 10 + header.size() + 1;
   header += std::string((64 - total % 64) % 64, ' ') + "\n";
-  FILE* f = fopen(path.c_str(), "wb");
-  if (!f) { fprintf(stderr, "cannot write %s\n", path.c_str()); lfExit(1); }
+  FILE* f = openOut(path, "wb");
   const char magic[] = "\x93NUMPY\x01\x00";
   fwrite(magic, 1, 8, f);
   uint16_t len = (uint16_t)header.size(); fwrite(&len, 2, 1, f);
   fwrite(header.data(), 1, header.size(), f);
-  fwrite(data.data(), 4, data.size(), f);
-  fclose(f);
+  return f;
+}
+inline void closeNpy(FILE* f, const std::string& path) {
+  bool failed = ferror(f);
+  if (fclose(f) || failed) { fprintf(stderr, "cannot finish writing %s\n", path.c_str()); lfExit(1); }
+}
+inline void writeNpy(const std::string& path, const std::vector<float>& data, const std::vector<size_t>& shape) {
+  FILE* f = openNpy(path, shape);
+  fwrite(data.data(), sizeof(float), data.size(), f);
+  closeNpy(f, path);
 }
 // ---------------------------------------------------------------- af3-any-model's published blobs
 // sokrypton/af3-any-model on Hugging Face publishes each model as ONE zstd-compressed stream of haiku records

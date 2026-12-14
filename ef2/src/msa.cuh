@@ -371,10 +371,10 @@ inline bool msaDrawFlag(const char* f) {
 inline uint64_t msaPassSeed(uint64_t seed, int pass) { return seed ^ 0x4d5341ull ^ ((uint64_t)pass * 0x9e3779b97f4a7c15ull); }
 // the pass's rows of the alignment as the encoder reads them: the row draw, the slot fill and the column mask
 struct MsaDraw { int S; std::vector<int> rows; std::vector<float> del, mask; };
-inline MsaDraw msaDraw(int T, uint64_t seed, bool deterministic, int pass) {
+inline MsaDraw msaDraw(int T, uint64_t seed, bool deterministic, int pass, int depthLimit = 0, float maskRate = -1) {
   const int depth = (int)M.meta("meta/msa_depth");
-  const int maxDepth = (int)M.meta("meta/msaMaxDepth");
-  const float rate = deterministic ? 0.f : (float)M.meta("meta/msaColumnMaskRate");
+  const int maxDepth = depthLimit ? depthLimit : (int)M.meta("meta/msaMaxDepth");
+  const float rate = deterministic ? 0.f : (maskRate >= 0 ? maskRate : (float)M.meta("meta/msaColumnMaskRate"));
   std::mt19937_64 rng(msaPassSeed(seed, pass));          // the pass's row draw
   std::mt19937_64 colRng(seed ^ 0x434f4cull);            // the fold's column mask: the same draw every pass
   std::vector<int> keep(depth);
@@ -425,9 +425,9 @@ inline MsaDraw msaDraw(int T, uint64_t seed, bool deterministic, int pass) {
   return { S, std::move(rows), std::move(del), std::move(mask) };
 }
 inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uint64_t seed, bool deterministic = false,
-                      int pass = 0) {
+                      int pass = 0, int depthLimit = 0, float maskRate = -1) {
   const int Cm = (int)M.meta("meta/msaChannels");
-  MsaDraw dr = msaDraw(T, seed, deterministic, pass);
+  MsaDraw dr = msaDraw(T, seed, deterministic, pass, depthLimit, maskRate);
   const int S = dr.S; const std::vector<int>& rows = dr.rows; const std::vector<float>& del = dr.del; const std::vector<float>& mask = dr.mask;
   size_t R = (size_t)S * T, P = (size_t)T * T;
   // 🔴 msak.: the encoder's state, live around every block's trunkBlock - so never in a shared family ("msa." is one,

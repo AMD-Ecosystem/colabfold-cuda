@@ -1,0 +1,57 @@
+// Per-fold overrides. A served request starts with a copy of the server defaults;
+// no request changes the loaded checkpoint or the defaults for the next one.
+#pragma once
+#include <cerrno>
+#include <charconv>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+struct InferenceOptions {
+  double lmMask = 0, lmDropout = -1, msaMask = -1;
+  int msaDepth = 0;
+  bool distogram = false, scores = false;
+
+  bool requested() const {
+    return lmMask > 0 || lmDropout >= 0 || msaMask >= 0 || msaDepth || distogram || scores;
+  }
+
+  // Same convention as samplerFlag: consumed, unknown, invalid.
+  int flag(const std::string& arg) {
+    if (arg == "--distogram-logits") { distogram = true; return 1; }
+    if (arg == "--confidence-arrays") { scores = true; return 1; }
+    const auto eq = arg.find('=');
+    const std::string key = arg.substr(0, eq);
+    const std::string value = eq == std::string::npos ? "" : arg.substr(eq + 1);
+    if (key == "--msa-max-depth") {
+      const char* end = value.data() + value.size();
+      auto r = std::from_chars(value.data(), end, msaDepth);
+      if (r.ec == std::errc() && r.ptr == end && msaDepth > 0) return 1;
+      fprintf(stderr, "--msa-max-depth requires a positive integer\n");
+      return -1;
+    }
+    double* rate = key == "--lm-mask-pct" ? &lmMask : key == "--lm-dropout" ? &lmDropout :
+                   key == "--msa-column-mask-rate" ? &msaMask : nullptr;
+    if (!rate) return 0;
+    char* end = nullptr;
+    errno = 0;
+    const double p = std::strtod(value.c_str(), &end);
+    if (errno || value.empty() || *end || !std::isfinite(p) || p < 0 || p > 1) {
+      fprintf(stderr, "%s requires a probability in [0, 1]\n", key.c_str());
+      return -1;
+    }
+    *rate = p;
+    return 1;
+  }
+};
+
+inline void inferenceHelp() {
+  printf("\nESMFold2 inference options (one GPU):\n"
+         "  --lm-mask-pct=P          mask residue tokens before ESM-C (default 0)\n"
+         "  --lm-dropout=P           pair dropout per pass (released models, default 0.3)\n"
+         "  --msa-max-depth=N        rows drawn per pass including the query (full models)\n"
+         "  --msa-column-mask-rate=P column mask probability (full models)\n"
+         "  --distogram-logits       also save raw pair logits as _distogram_logits.npy\n"
+         "  --confidence-arrays      also save pLDDT, PAE, pTM, ipTM and directional chain scores as .npy\n");
+}
