@@ -41,7 +41,7 @@ TMP = tmp_dir("/tmp/af3-gate")
 SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE"
 # RMSD may move this much (A), pLDDT this much (points) before the gate fails: an f16 path
 # reorders sums, so a kernel change that is right still moves the last digits
-TOL_RMSD, TOL_PLDDT = 0.05, 0.5
+TOL_RMSD, TOL_PLDDT, TOL_PTM = 0.05, 0.5, 0.01
 
 
 def chain_sequence(pdb, chain):
@@ -117,9 +117,12 @@ def run(name, model, inputs, fold, ref, codes=None):
     cmd = [os.path.join(REPO, "cf-af3"), f"--out={pdb}", f"--model={model}", *inputs, *fold]
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
-    m = re.search(r"mean pLDDT ([\d.]+)\s+pTM ([\d.nan]+)", text)
+    # Use the final summary, which follows any per-seed and per-sample lines.
+    m = re.search(r"^mean pLDDT ([\d.]+)\s+pTM (\S+)", text, re.M)
     if p.returncode or not m or not os.path.exists(pdb):
         return {"error": text.strip().splitlines()[-1] if text.strip() else f"exit {p.returncode}"}
+    if not re.fullmatch(r"\d+(?:\.\d+)?", m.group(2)):
+        return {"error": f"invalid pTM {m.group(2)}"}
     r = None
     if ref:
         s = subprocess.run([sys.executable, os.path.join(HERE, "score.py"), pdb, *ref], capture_output=True, text=True)
@@ -229,6 +232,8 @@ def main():
             verdict, failed = "FAILED: " + got["error"], failed + 1
         elif want and not write:
             ok = abs(got["plddt"] - want["plddt"]) <= TOL_PLDDT
+            # Compare the absolute pTM change at the four decimals printed by the binary.
+            ok = ok and round(abs(float(got["ptm"]) - float(want["ptm"])), 4) <= TOL_PTM
             if want.get("rmsd") is not None: ok = ok and got["rmsd"] is not None and abs(got["rmsd"] - want["rmsd"]) <= TOL_RMSD
             for cls in ("ligand", "nucleic"):     # bond rms may move 0.01 A
                 if cls in want: ok = ok and cls in got and abs(got[cls] - want[cls]) <= 0.01
