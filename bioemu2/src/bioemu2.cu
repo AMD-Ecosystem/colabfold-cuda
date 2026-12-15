@@ -34,7 +34,8 @@ static std::string readText(const std::string& path) {
 }
 
 struct Opts { std::string dir, oracle, out = "fold.pdb"; uint64_t seed = 0; int samples = 5; int steps = 200;
-              double stepScale = -1; int passes = 4; std::string sampler = "edm", potentials; };
+              double stepScale = -1; int passes = 4; std::string sampler = "edm", potentials;
+              bool defaults = false, samplesGiven = false; };
 
 // ---- steering: the input's tables (steer/*, steering-tables.js's, the featuriser's --steering) as steer.h reads them
 static be2steer::Tables steerTables() {
@@ -491,7 +492,8 @@ static bool flagInto(const std::string& f, Opts& o) {
   if (!f.compare(0, 6, "--out=")) o.out = f.substr(6);
   else if (!f.compare(0, 7, "--seed=")) o.seed = strtoull(f.c_str() + 7, nullptr, 10);
   else if (!f.compare(0, 8, "--steps=")) o.steps = atoi(f.c_str() + 8);
-  else if (!f.compare(0, 10, "--samples=")) o.samples = atoi(f.c_str() + 10);
+  else if (!f.compare(0, 10, "--samples=")) { o.samples = atoi(f.c_str() + 10); o.samplesGiven = true; }
+  else if (f == "--defaults") o.defaults = true;    // the vendor's `bioemu2` CLI where unset (optsValid)
   else if (!f.compare(0, 13, "--step-scale=")) o.stepScale = atof(f.c_str() + 13);
   else if (!f.compare(0, 9, "--passes=")) o.passes = atoi(f.c_str() + 9);
   else if (!f.compare(0, 10, "--sampler=")) o.sampler = f.substr(10);
@@ -503,7 +505,10 @@ static bool flagInto(const std::string& f, Opts& o) {
   return true;
 }
 // what a fold's settings may be, refused by name
-static bool optsValid(const Opts& o) {
+// --defaults: the vendor's own CLI (bioemu2 cli.py: --num-samples 8, sampler edm, each sampler's 200 steps, and
+// model.py's num_steps_recycle 3, i.e. 4 passes) - only its sample count differs from this port's
+static bool optsValid(Opts& o) {
+  if (o.defaults && !o.samplesGiven) o.samples = 8;
   if (o.steps < 2) { fprintf(stderr, "BioEmu2 samples with at least 2 steps, got %d\n", o.steps); return false; }
   if (o.sampler != "edm" && o.sampler != "edm_gd" && o.sampler != "edm_fk" && o.sampler != "edm_fkc") {
     fprintf(stderr, "Error: BioEmu2 sampler %s: edm, edm_gd, edm_fk or edm_fkc\n", o.sampler.c_str());

@@ -44,6 +44,7 @@ There are no templates and no alignment search: bring an alignment with `--a3m` 
 | `--steps=N` | 200 | sampler steps (at least 2) |
 | `--seed=N` | 0 | the sampler's noise. This port draws its own noise, so a seed gives a different sample from the reference's |
 | `--passes=N` | 4 | trunk passes |
+| `--defaults` | | the vendor's `bioemu2` CLI where the command sets none: 8 samples (its `--num-samples`). Its sampler (`edm`), 200 steps and 4 passes are already the defaults |
 | `--mode=structure\|equilibrium` | structure (equilibrium with `--propagate-from`) | `equilibrium` samples the equilibrium ensemble (method token 4, step scale 1.0) instead of a structure (7, 1.5) |
 | `--contacts=<json>` | none | contact conditioning, BioEmu2's `Contact` form (`[{"token1": {"asym_id", "res_id"[, "atom_name"]}, "token2": ..., "max_distance"}]`; a named atom must be a token's centre). Example: `fixtures/bioemu2/contacts.json` |
 | `--propagate-from=<pdb\|cif> [--lag-ns=1] [--propagation-steps=1]` | none (lag 1 ns, 1 step) | propagation: each sample a trajectory of N lag-time steps from that structure (equilibrium sampling, the frame as `coords_cond`, the endpoint superposed on the previous frame); sample `i * N + k` is trajectory i, step k + 1 |

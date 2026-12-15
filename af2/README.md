@@ -90,6 +90,7 @@ Monomer models 3–5 have no template embedder and refuse template inputs.
 | `--out=<path>` | `fold.pdb` | the structure; the other outputs are named after it |
 | `--recycles=N` | 3 | N+1 passes through the network |
 | `--tolerance=<A>` | off | stop early once a pass moves the structure less than this (ColabFold's rule, from the second pass on) |
+| `--defaults` | | ColabFold 1.6.3's own settings for the model where the command sets none (`cpp/featurise/run_defaults.h`, from AlphaFold's `config.py`): monomer models 3 recycles, no early stop, 512 MSA rows and 5,120 extra (models 1, 3, 4) or 1,024 (2, 5); multimer v3 models 20 recycles, stopping at 0.5 A, 508 rows and 2,048 extra (models 1-3) or 1,152 (4, 5). ColabFold folds all five models and ranks them; this folds the one `--model` names. With a template ColabFold takes models 1 and 2 to 508 rows, which this does not |
 | `--frames=<dir>` | | write every pass's result as it lands (see "Watching a fold") |
 | `--relax` | | AlphaFold 2's Amber relaxation of the fold, as `run_alphafold.py` runs it, natively on the GPU ([`omm/relax`](../omm/relax/README.md)): writes `<stem>_relaxed.pdb` beside the fold |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |

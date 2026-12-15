@@ -207,7 +207,7 @@ def run_defaults_rows():
     fetch = open(os.path.join(feat, "fetch.h")).read()
     models = re.findall(r'"([^"]+)"', re.search(r'static const std::vector<std::string> m = \{([^}]*)\}', fetch).group(1))
     aliases = dict(re.findall(r'\{"([^"]+)", "([^"]+)"\}', re.search(r"familyAliases\(\).*", open(os.path.join(feat, "tables.inc")).read()).group(0)))
-    rows = set(re.findall(r'\{"([^"]+)", \{\d+, \d+, \d+\}\}', open(os.path.join(feat, "run_defaults.h")).read()))
+    rows = set(re.findall(r'\{"([^"]+)", \{\d+, \d+, \d+(?:, \w+)?\}\}', open(os.path.join(feat, "run_defaults.h")).read()))
     missing = [m for m in models if aliases.get(m, m) not in rows]
     return None if not missing else "no --defaults row for " + ", ".join(missing)
 
