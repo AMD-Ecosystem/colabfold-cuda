@@ -1025,7 +1025,7 @@ static int foldMain(int argc, char** argv) {
   if (!oracle.empty()) M.load(oracle);
   int rc = foldInput(oracle, out, recycles, profile, false, t0);
   if (DETACH && rc == 0) { printf("af2: done\n"); fflush(stdout); fflush(stderr); fclose(stdout); }
-  finish(rc);
+  return rc;
 }
 
 // `af2 --job=<job.json> --out=<pdb>` (any first argument that is a flag): the whole protocol in this one process -

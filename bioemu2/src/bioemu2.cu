@@ -588,7 +588,7 @@ static int foldMain(int argc, char** argv) {
   M.load(o.dir);
   if (!o.oracle.empty()) M.load(o.oracle);
   for (int sgi = weightSegs; sgi < (int)M.segs.size(); ++sgi) M.upload(sgi);
-  finish(foldInput(o));
+  return foldInput(o);
 }
 
 int main(int argc, char** argv) {
