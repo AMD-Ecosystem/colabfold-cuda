@@ -39,8 +39,8 @@ More examples:
 
 | `--model=` | | download |
 |---|---|---:|
-| `ef2-fast-600m` (default) | biohub's experimental ESMFold2 on ESM-C 600M, with Synthyra's confidence head | 129 MB + 224 MB (ESM-C) |
-| `ef2-fast-300m` | its 300M sibling | 129 MB + 130 MB |
+| `ef2-fast-600m` (default) | biohub's experimental ESMFold2 on ESM-C 600M, with Synthyra's confidence head | 172 MB + 519 MB (ESM-C) |
+| `ef2-fast-300m` | its 300M sibling | 172 MB + 302 MB |
 | `ef2-fast`, `ef2` | biohub's two released checkpoints (ESMFold2-Fast and ESMFold2) on ESM-C 6B (below) | 698 MB / 868 MB + 5.5 GB (ESM-C 6B) |
 | `ef2.1-fast`, `ef2.1` | their 2.1 releases, with a retrained confidence head (below) | the same |
 
@@ -194,25 +194,28 @@ Each file appears complete, so a viewer can poll the directory.
 
 The weights carry their authors' licences; check them before use beyond research.
 
-They are downloaded once into `model-esmfold2-int5/` and `model-esmc-600m-int3/` (300M: `model-ef2-fast-300m-int5/`,
-`model-esmc-300m-int3/`) in `~/.cache/localfold`, or in the directory `--weights-dir=<dir>` names.
+All of them are af3-any-model's files, read as published: the two fast models as int8
+(`esmfold2/esmfold2_lm600m.int8.bin.zst` and `lm/esmc_600m.bin.zst`; 300M likewise), downloaded once into
+`af3am-<name>/` in `~/.cache/localfold`, or in the directory `--weights-dir=<dir>` names. (Until 2026-12-16 the fast
+models read LocalFold's int5 trunk and int3 ESM-C bundles, the page's; `--fold-bundle=` and `--esmc-bundle=` still
+take them.)
 `cpp/featurise/fetch-weights ef2-fast-600m` downloads them without folding (it takes `--weights-dir` too).
 
 ## Accuracy
 
 With `--exact`, every stage agrees with biohub's float32 forward to about 1e-6 (relative), and the confidence head
 with Synthyra's. The default fast path moves the trunk by 8.2e-4 and pTM in the fourth decimal (6MRR 0.751067 against
-0.750974). The published int5 weights cost some accuracy against float32: 6MRR 0.84 -> 1.42 Å (pLDDT 78.3 -> 77.2),
-1BRS 0.53 -> 0.92 Å. Against deposited structures (the gate's cases, on the published weights):
+0.750974). The int8 weights against the int5/int3 bundles the fast models read before: 6MRR over eight seeds
+0.70 Å median (0.88 mean) against 1.51 (1.40). Against deposited structures (the gate's cases, seed 1, on an A100):
 
 | case | CA RMSD | pLDDT | pTM |
 |---|---:|---:|---:|
-| 6MRR from its sequence | 1.422 Å | 77.21 | 0.737 |
-| 1QYS from its sequence | 0.865 Å | 83.86 | 0.878 |
-| 5CAJ from its sequence | 2.077 Å | 90.82 | 0.944 |
-| 1BRS A:D from its two sequences | 0.923 Å | 94.46 | 0.967 |
-| 6MRR + glycerol + phosphoserine at 3 | 1.625 Å, ligand bonds 0.115 | 80.15 | 0.790 |
-| KRAS + sotorasib (AF3's job) | ligand bonds 0.031, SG-C25 1.79 Å | 83.70 | 0.911 |
+| 6MRR from its sequence | 1.674 Å | 78.55 | 0.756 |
+| 1QYS from its sequence | 1.004 Å | 85.03 | 0.900 |
+| 5CAJ from its sequence | 2.046 Å | 92.03 | 0.949 |
+| 1BRS A:D from its two sequences | 0.518 Å | 94.60 | 0.968 |
+| 6MRR + glycerol + phosphoserine at 3 | 1.650 Å, ligand bonds 0.040 | 78.81 | 0.765 |
+| KRAS + sotorasib (AF3's job) | ligand bonds 0.018, SG-C25 1.86 Å | 88.31 | 0.941 |
 
 On the covalent KRAS/sotorasib job the ligand is bonded to Cys12 through the declared bond. The atom-inputs window
 (`--inputs-window`) wins on some targets and loses on others: 6MRR 0.92 Å windowed against 1.59 dense, 5CAJ 2.10

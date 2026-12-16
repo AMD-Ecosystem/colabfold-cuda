@@ -9,7 +9,6 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = {"esmc-300m": "ef2-fast-300m", "esmc-600m": "ef2-fast-600m",
           "esmc-6b": "ef2-fast", "esm2-3b": "chai1"}
-FOLD_BUNDLES = {"esmc-300m": "model-esmc-300m-int3", "esmc-600m": "model-esmc-600m-int3"}
 
 
 def main():
@@ -26,13 +25,7 @@ def main():
             common = [f"--sequence={seq}", f"--weights-dir={args.weights_dir.resolve()}", *flags]
             subprocess.run([ROOT / port, f"--model={fold}", *common, "--save-plm-embeddings",
                             "--steps=2", "--out=fold.pdb"], check=True, cwd=work)
-            # The same weights on both sides: ESMFold2-fast folds read the page's int3 ESM-C bundles, where cf-plm
-            # fetches af3-any-model's int8 - so for those two cf-plm is given the fold's own bundle.
-            solo = [*common]
-            if args.model in FOLD_BUNDLES:
-                solo = [a for a in common if not a.startswith("--weights-dir=")]
-                solo.append(f"--bundle={(args.weights_dir / FOLD_BUNDLES[args.model]).resolve()}")
-            subprocess.run([ROOT / "cf-plm", f"--model={args.model}", *solo, "--out=solo"], check=True, cwd=work)
+            subprocess.run([ROOT / "cf-plm", f"--model={args.model}", *common, "--out=solo"], check=True, cwd=work)
             if not filecmp.cmp(work / "fold_plm_embeddings.npy", work / "solo_embeddings.npy", shallow=False):
                 raise AssertionError((args.model, flags))
             print("PASS", args.model, *flags)
