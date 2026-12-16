@@ -4,7 +4,7 @@ The ESM-C and ESM2 towers run inside `cf-ef2` and `cf-af3` respectively, or on t
 
 | tower | file | read by | weights |
 |---|---|---|---|
-| **ESM-C** 600M, 300M, 6B | `esmc.cuh` | ESMFold2 (`ef2`), through its shim `ef2/src/shim.cuh`, which mixes all 37 hidden states | LocalFold's published int3 bundles (600M, 300M); 6B as resident int8 codes |
+| **ESM-C** 600M, 300M, 6B | `esmc.cuh` | ESMFold2 (`ef2`), through its shim `ef2/src/shim.cuh`, which mixes every hidden state (31 at 300M, 37 at 600M, 81 at 6B) | in a fold, LocalFold's published int3 bundles (600M, 300M) and af3-any-model's resident int8 codes (6B); in `cf-plm`, af3-any-model's int8 for all three |
 | **ESM2** 3B | `esm2.cuh` | Chai-1 (`af3 --model=chai1`), its last state onto each protein token | af3-any-model's `lm/esm2.bin.zst`, resident int8 codes (2.7 GB, not 11) |
 
 - `esmcTower(e, ids, seq, onState)` runs ESM-C over the rows and hands every hidden state - the embedding, each
@@ -34,11 +34,14 @@ The file `example_embeddings.npy` contains one FP32 row per residue after final 
 Weights are af3-any-model's int8 towers, fetched into `~/.cache/localfold` or `--weights-dir=DIR`, or loaded
 directly with `--bundle=DIR`. The ESM-C models are the ones ESMFold2 reads: at 300M and 600M biohub's
 `ESMC-300M-1500000` and `ESMC-600M-1500000`, not the public `ESMC-300M`/`ESMC-600M`. Against the float32 models on 6MRR, the
-int8 300M and 600M states are 1.6e-2 relative RMS (per-residue cosine 0.9998 or better); the 6B and ESM2 3B are not
-measured. The ESMFold2-fast folds read LocalFold's int3 ESM-C bundles instead (0.38 at 600M), so their
+int8 300M and 600M states are 1.6e-2 relative RMS (per-residue cosine 0.9998 or better) and ESM2 3B's 1.0e-2
+([dev/af3.md](../dev/af3.md), Chai-1); the 6B is not measured. The ESMFold2-fast folds read LocalFold's int3 ESM-C bundles instead (0.38 at 600M), so their
 `--save-plm-embeddings` is not `cf-plm`'s output unless `cf-plm` is given that bundle.
-`--fast` (default), `--no-fp8` and `--exact` change nothing on these int8 weights, which every mode runs
-as the folds do; they choose ESM-C's arithmetic only with a float `--bundle`.
+On a card with FP8 (compute capability 8.9 and up: L4, RTX, Hopper, Blackwell) the default `--fast` runs ESM-C's
+int8 weights as e4m3 when there is room for the copy, as the folds do - a further approximation, not measured
+against the float models; `--no-fp8` or `--exact` keeps the int8 path. On a card without FP8 (A100, T4) the three
+modes are identical on int8 weights, and `--exact` chooses float32 arithmetic only with a float `--bundle`. ESM2
+has no FP8 form and runs the same in every mode.
 
 ## During folding
 
