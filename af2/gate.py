@@ -190,7 +190,12 @@ def main():
                 f"RMSD {got['rmsd']:.3f} A  pLDDT {got['plddt']:6.2f}  pTM {got['ptm']:>6s}  {got['ms']:7.1f} ms  "
             print(f"{name:24s} {body}{verdict}", flush=True)
     if not only or "oracles" in only:
-        for name, data, passes in oracle_cases():
+        cases = oracle_cases()
+        if only and not cases:
+            print("No af2/data-*/oracle/model.idx found. No oracle comparisons ran. "
+                  "For export options, run python3 af2/oracle.py --help in your af3-any-model environment.")
+            failed += 1
+        for name, data, passes in cases:
             weights = os.path.join(HERE, "weights-" + read_model(data))
             for arm, fast in (("f32", False), ("fast", True)):
                 worst, error = run_oracle(data, passes, weights, fast)
