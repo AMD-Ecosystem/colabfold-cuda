@@ -196,17 +196,14 @@ The weights carry their authors' licences; check them before use beyond research
 
 All of them are af3-any-model's files, read as published: the two fast models as int8
 (`esmfold2/esmfold2_lm600m.int8.bin.zst` and `lm/esmc_600m.bin.zst`; 300M likewise), downloaded once into
-`af3am-<name>/` in `~/.cache/localfold`, or in the directory `--weights-dir=<dir>` names. (Until 2026-12-16 the fast
-models read LocalFold's int5 trunk and int3 ESM-C bundles, the page's; `--fold-bundle=` and `--esmc-bundle=` still
-take them.)
+`af3am-<name>/` in `~/.cache/localfold`, or in the directory `--weights-dir=<dir>` names.
 `cpp/featurise/fetch-weights ef2-fast-600m` downloads them without folding (it takes `--weights-dir` too).
 
 ## Accuracy
 
 With `--exact`, every stage agrees with biohub's float32 forward to about 1e-6 (relative), and the confidence head
 with Synthyra's. The default fast path moves the trunk by 8.2e-4 and pTM in the fourth decimal (6MRR 0.751067 against
-0.750974). The int8 weights against the int5/int3 bundles the fast models read before: 6MRR over eight seeds
-0.70 Å median (0.88 mean) against 1.51 (1.40). Against deposited structures (the gate's cases, seed 1, on an A100):
+0.750974). On the int8 weights 6MRR folds at 0.70 Å median over eight seeds (0.88 mean). Against deposited structures (the gate's cases, seed 1, on an A100):
 
 | case | CA RMSD | pLDDT | pTM |
 |---|---:|---:|---:|

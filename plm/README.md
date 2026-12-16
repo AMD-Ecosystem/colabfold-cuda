@@ -4,7 +4,7 @@ The ESM-C and ESM2 towers run inside `cf-ef2` and `cf-af3` respectively, or on t
 
 | tower | file | read by | weights |
 |---|---|---|---|
-| **ESM-C** 600M, 300M, 6B | `esmc.cuh` | ESMFold2 (`ef2`), through its shim `ef2/src/shim.cuh`, which mixes every hidden state (31 at 300M, 37 at 600M, 81 at 6B) | in a fold, LocalFold's published int3 bundles (600M, 300M) and af3-any-model's resident int8 codes (6B); in `cf-plm`, af3-any-model's int8 for all three |
+| **ESM-C** 600M, 300M, 6B | `esmc.cuh` | ESMFold2 (`ef2`), through its shim `ef2/src/shim.cuh`, which mixes every hidden state (31 at 300M, 37 at 600M, 81 at 6B) | af3-any-model's int8 files (`lm/esmc_300m`, `lm/esmc_600m`, `lm/esmc`), in a fold and in `cf-plm` alike |
 | **ESM2** 3B | `esm2.cuh` | Chai-1 (`af3 --model=chai1`), its last state onto each protein token | af3-any-model's `lm/esm2.bin.zst`, resident int8 codes (2.7 GB, not 11) |
 
 - `esmcTower(e, ids, seq, onState)` runs ESM-C over the rows and hands every hidden state - the embedding, each
