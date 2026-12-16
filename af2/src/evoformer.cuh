@@ -8,6 +8,7 @@
 #include "smallmsa.cuh"
 #include "fp8msa.cuh"
 #include "fp8pair.cuh"
+#include "dropout.cuh"
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
@@ -501,7 +502,10 @@ inline const half* paddedFeat2dWeight(const float* wf, int C, int H) {
   return it->second;
 }
 inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
-                            const float* msaMask) {
+                            const float* msaMask, const unsigned char* keep) {
+  auto add = [&](auto project) {
+    af2drop::residual(msa, rowsN, t.L, C, keep, af2drop::MsaRow, MSA16 && !MSA16_HALF, MSA16 && MSA16_HALF, project);
+  };
   int L = t.L; size_t pairs = (size_t)L * L, rows = (size_t)rowsN * L;
   std::string R = S + "msa_row_attention_with_pair_bias";
   if (FAST) {
@@ -529,6 +533,15 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
       B16* m16 = reinterpret_cast<B16*>(msa);
       AttnW w = attnWeights(R + "/attention", blk, C);
       int Wp = w.H * w.Dp, stride = (L + 7) / 8 * 8;
+      // A masked BF16 MSA requires this epilogue (see MSA16 in foldInput):
+      // flashGrid returns half, even with a BF16 residual.
+      const bool emitLn = BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM);
+      auto project = [&](const void* head) {
+        add([&](float* dst) {
+          ltGemm(head, msaWeight<B16>(w.out, (size_t)Wp * C), dst, !BF, rows, Wp, C,
+                 P(R + "/attention/output_b", blk), false, 1.f, 0, 0, BF);
+        });
+      };
       const std::string ln = S + "msa_column_attention/query_norm";
       // the FP8 tensor cores' form (fp8msa.cuh): the LN'd rows e4m3, the q/k/v/gate GEMM e4m3 x e4m3 -> f16, the next LN emitted e4m3
       if constexpr (BF) if (f8m::on()) {
@@ -538,29 +551,28 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
                                                                               P(R + "/query_norm/offset", blk), f8m::XN_SCALE);
         half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
         f8m::gemm(xn8, f8m::weight(R + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp), qkvg, CUDA_R_16F, rows, C, 4 * Wp, w.qkvgBias, false, 0.f, 1.f / f8m::XN_SCALE);
-        const bool emit = C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM);
         if (!t.msaOnes) {
           half* oh = scratch<half>("fatt.o", rows * Wp);
           flashGrid<half>(qkvg, bias, stride, msaMask, oh, L, w.H, w.Dp, 0, rowsN, false, 1.f / sqrtf((float)w.D));
-          if (emit) {
+          if (emitLn) {
             F8* xn2 = scratch<F8>(F8_COL_LN, rows * C);
-            outLn256<B16, F8, half>(oh, w.out, P(R + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows);
+            outLn256<B16, F8, half>(oh, w.out, P(R + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows, {keep, L});
             EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows };
             return;
           }
-          ltGemm(oh, msaWeight<B16>(w.out, (size_t)Wp * C), m16, !BF, rows, Wp, C, P(R + "/attention/output_b", blk), false, 1.f, 0, 0, BF);
+          project(oh);
           return;
         }
         B16* o = scratch<B16>("fatt.o16", rows * Wp);
         msaFlash<false>(qkvg, bias, stride, o, L, w.H, rowsN, 1.f / sqrtf((float)w.D));
-        if (emit) {
+        if (emitLn) {
           F8* xn2 = scratch<F8>(F8_COL_LN, rows * C);
           outLn256<B16, F8>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(R + "/attention/output_b", blk), m16,
-                            P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows);
+                            P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows, {keep, L});
           EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows };
           return;
         }
-        ltGemm(o, msaWeight<B16>(w.out, (size_t)Wp * C), m16, !BF, rows, Wp, C, P(R + "/attention/output_b", blk), false, 1.f, 0, 0, BF);
+        project(o);
         return;
       }
       half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
@@ -580,27 +592,27 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
       if (!t.msaOnes) {
         half* oh = scratch<half>("fatt.o", rows * Wp);
         flashGrid<half>(qkvg, bias, stride, msaMask, oh, L, w.H, w.Dp, 0, rowsN, false, 1.f / sqrtf((float)w.D));
-        if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM)) {
+        if (emitLn) {
           half* xn2 = scratch<half>("fcol.xn", rows * C);
           outLn256<B16, half, half>(oh, w.out, P(R + "/attention/output_b", blk), m16,
-                                    P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows);
+                                    P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows, {keep, L});
           EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows };
           return;
         }
-        ltGemm(oh, msaWeight<B16>(w.out, (size_t)Wp * C), m16, !BF, rows, Wp, C, P(R + "/attention/output_b", blk), false, 1.f, 0, 0, BF);
+        project(oh);
         return;
       }
       B16* o = scratch<B16>("fatt.o16", rows * Wp);
       msaFlash<false>(qkvg, bias, stride, o, L, w.H, rowsN, 1.f / sqrtf((float)w.D));
-      if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM)) {
+      if (emitLn) {
         // the output projection writes the column attention's LayerNorm'd rows as well (outln.cuh): no LN pass there
         half* xn2 = scratch<half>("fcol.xn", rows * C);
         outLn256<B16, half>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(R + "/attention/output_b", blk), m16,
-                            P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows);
+                            P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows, {keep, L});
         EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows };
         return;
       }
-      ltGemm(o, msaWeight<B16>(w.out, (size_t)Wp * C), m16, !BF, rows, Wp, C, P(R + "/attention/output_b", blk), false, 1.f, 0, 0, BF);
+      project(o);
       });
       return;
     }
@@ -617,13 +629,13 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
         lnQkvg64(msa, P(R + "/query_norm/scale", blk), P(R + "/query_norm/offset", blk), w.qkvg, w.qkvgBias, qkvg, 0, rows);
         half* o = scratch<half>("fatt.o", rows * Wp);
         flashGrid<half>(qkvg, bias, stride, keyMask, o, L, w.H, w.Dp, 0, rowsN, false, 1.f / sqrtf((float)w.D));
-        projAdd64(o, w.out, P(R + "/attention/output_b", blk), msa, rows);
+        add([&](float* dst) { projAdd64(o, w.out, P(R + "/attention/output_b", blk), dst, rows); });
         return;
       }
     }
     half* xn = scratch<half>("frow.xn", rows * C);
     layerNormH(msa, xn, rows, C, R + "/query_norm", blk);
-    attentionCore(xn, rowsN, L, C, R + "/attention", blk, ones ? nullptr : msaMask, bias, msa, false);
+    add([&](float* dst) { attentionCore(xn, rowsN, L, C, R + "/attention", blk, ones ? nullptr : msaMask, bias, dst, false); });
     return;
   }
   needF32Pair("af2 msa row attention (unfused)");
@@ -638,7 +650,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
   float* xn = scratch<float>("row.xn", rows * C);
   layerNorm(msa, xn, rows, C, R + "/query_norm", blk);
   float* out = scratch<float>("row.out", rows * C);
-  gatedAttention(xn, rowsN, L, C, R + "/attention", blk, H, D, rowOnes ? nullptr : msaMask, bias, out, msa);
+  add([&](float* dst) { gatedAttention(xn, rowsN, L, C, R + "/attention", blk, H, D, rowOnes ? nullptr : msaMask, bias, out, dst); });
 }
 inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
                                const float* msaMask) {
@@ -1536,7 +1548,7 @@ __global__ void operand2K(const float* proj, const float* gate, const float* pb,
   }
   if (t < (size_t)2 * C) bias[t] = (int)t < C ? pb[side * C + t] : gb[side * C + t - C];
 }
-inline void triangleBlocked2(float* pair, const float* mask, int L, int C, const std::string& T, int blk, bool outgoing) {
+inline void triangleBlocked2(float* pair, const float* mask, int L, int C, const std::string& T, int blk, bool outgoing, float* dst) {
   struct Op { half* w; float* b; };
   static LF_TLS std::map<std::tuple<std::string, int, int>, Op> ops;
   auto opOf = [&](int side) {
@@ -1553,7 +1565,7 @@ inline void triangleBlocked2(float* pair, const float* mask, int L, int C, const
                  P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
                  PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk),
                  PH(T + "/gating_linear/weights", blk), P(T + "/gating_linear/bias", blk) };
-  triangleBlockedHalf(pair, mask, L, C, w, outgoing, AF2_CHUNK);
+  triangleBlockedHalf(pair, mask, L, C, w, outgoing, AF2_CHUNK, dst);
 }
 // 🔴 ON AN SM WITH AN A100's SHARED MEMORY, af3's streaming kernels as AF3 runs them at 128 channels (below)
 inline bool af2Wide128() {
@@ -1569,7 +1581,7 @@ inline bool af2Wide128() {
 // for b alone, then over each block's rectangle for a and its gating rows, a bf16 contraction, and the output kernel
 // (its bias in the epilogue) over the rectangle - where triangleBlockedHalf ran an LN, a GEMM and a transposing gate a
 // chunk and five passes on the way out, its f16 contraction on cuBLAS's 64-wide batched tiles
-inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, const std::string& T, int blk, bool outgoing) {
+inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, const std::string& T, int blk, bool outgoing, float* dst) {
   using B16 = __nv_bfloat16;
   const int Lp = (L + 7) / 8 * 8; const size_t plane = (size_t)Lp * Lp;
   TriFused tw = triFusedWeights(T, blk, C);
@@ -1601,7 +1613,7 @@ inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, 
       if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, Lp, w, Lp, 1.f, b, Lp, plane, a, Lp, rm.size, prod, Lp, rm.size, C);
       else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, w, Lp, Lp, 1.f, a, w, rm.size, b, Lp, plane, prod, w, rm.size, C);
       triangleOutRun<128, 4, B16>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                  PH(T + "/output_projection/weights", blk), t2, pair, L, Lp, P(T + "/output_projection/bias", blk), rm, tw.wout);
+                                  PH(T + "/output_projection/weights", blk), t2, dst, L, Lp, P(T + "/output_projection/bias", blk), rm, tw.wout);
     }
   );
   releaseScratch({ "trib." });
@@ -1609,7 +1621,7 @@ inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, 
 // the triangle's whole-form buffers (both precisions'): what a pass already holds counts toward its room
 #define TRI_FAST_HELD { "ftri.a8", "ftri.b8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf" }
 inline void triangleMultiplication(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
-                                   bool outgoing, bool pairOnes = false) {
+                                   bool outgoing, bool pairOnes, float* dst) {
   size_t pairs = (size_t)L * L;
   std::string T = S + (outgoing ? "triangle_multiplication_outgoing" : "triangle_multiplication_incoming");
   // on a card short of room, in blocks of the output, where the whole form would not fit with room to spare
@@ -1620,8 +1632,8 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       needF32Pair("af2 blocked triangle");
       if (C == 128 && af2Wide128() && L >= AF2_WIDE_L &&
           fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8)))
-        triangleBlockedFused2(pair, pairOnes ? nullptr : pairMask, L, C, T, blk, outgoing);
-      else triangleBlocked2(pair, pairMask, L, C, T, blk, outgoing);
+        triangleBlockedFused2(pair, pairOnes ? nullptr : pairMask, L, C, T, blk, outgoing, dst);
+      else triangleBlocked2(pair, pairMask, L, C, T, blk, outgoing, dst);
       return;
     }
   }
@@ -1660,9 +1672,9 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       if (outgoing) triContractTN(np8, cs8, C, 1.f, a8, b8, pb, true);
       else triContractTN(np8, cs8, C, 1.f, b8, a8, pb, true);
       if (t28) triangleOutRun<128, 4, __nv_bfloat16, F8>(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                                         PH(T + "/output_projection/weights", blk), (const F8*)t2, pair, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
+                                                         PH(T + "/output_projection/weights", blk), (const F8*)t2, dst, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
       else triangleOutRun<128, 4, __nv_bfloat16>(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                                 PH(T + "/output_projection/weights", blk), t2, pair, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
+                                                 PH(T + "/output_projection/weights", blk), t2, dst, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
       return;
     }
     __nv_bfloat16* a = scratch<__nv_bfloat16>("ftri.abf", plane * C); __nv_bfloat16* b = scratch<__nv_bfloat16>("ftri.bbf", plane * C);
@@ -1677,7 +1689,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.pbf", plane * C);
     triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod);
     triangleOutRun<128, 4, __nv_bfloat16>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                          PH(T + "/output_projection/weights", blk), t2, pair, L, Lp, P(T + "/output_projection/bias", blk), {}, w.wout);
+                                          PH(T + "/output_projection/weights", blk), t2, dst, L, Lp, P(T + "/output_projection/bias", blk), {}, w.wout);
     return;
   }
   if (FAST && C == 64 && fitsSmem(std::max(triIn256Smem<half>(64, 8), triangleOutSmem<64, 4, float, 32, float>()))) {
@@ -1700,7 +1712,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, Lp, Lp, Lp, &one, a, CUDA_R_16F, Lp, plane, b, CUDA_R_16F, Lp,
                                     plane, &zero, prod, CUDA_R_32F, Lp, plane, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     triangleOutRun<64, 4, float>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                 PH(T + "/output_projection/weights", blk), t2, pair, L, Lp, P(T + "/output_projection/bias", blk), {}, w.wout);
+                                 PH(T + "/output_projection/weights", blk), t2, dst, L, Lp, P(T + "/output_projection/bias", blk), {}, w.wout);
     return;
   }
   if (FAST && C == 128 && triFusedFits<__nv_bfloat16>()) {
@@ -1716,9 +1728,9 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.pbf", plane * C);
     triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod);
     if (!triOutSets(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                    PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, pair, L, Lp, plane))
+                    PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, dst, L, Lp, plane))
       triOutRaw<__nv_bfloat16, true>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                     PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, pair, L, Lp,
+                                     PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, dst, L, Lp,
                                      plane);
     return;
   }
@@ -1748,7 +1760,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, Lp, Lp, Lp, &one, a, CUDA_R_16F, Lp, plane, b, CUDA_R_16F, Lp,
                                     plane, &zero, prod, CUDA_R_32F, Lp, plane, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     triangleOutRun<128, 4, float>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                  PH(T + "/output_projection/weights", blk), t2, pair, L, Lp, P(T + "/output_projection/bias", blk), {}, w.wout);
+                                  PH(T + "/output_projection/weights", blk), t2, dst, L, Lp, P(T + "/output_projection/bias", blk), {}, w.wout);
     return;
   }
   needF32Pair("af2 triangle multiplication (unfused)");
@@ -1785,7 +1797,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk), L, Lp);
     float* out = scratch<float>("ftri.out", pairs * C);
     ltGemm(cn, w.out, out, false, pairs, C, C, P(T + "/output_projection/bias", blk), false, 0.f);
-    gateMulAddHK<<<blocks(pairs * C), 256, 0, STREAM>>>(pair, out, og, pairs, C, C);
+    gateMulAddHK<<<blocks(pairs * C), 256, 0, STREAM>>>(dst, out, og, pairs, C, C);
     return;
   }
   float* xn = scratch<float>("tri.xn", pairs * C);
@@ -1827,7 +1839,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
   float* g = scratch<float>("tri.g", pairs * C);
   gemm(xn, P(T + "/gating_linear/weights", blk), g, pairs, C, C);
   gateMulAddK<<<blocks((C & 3) == 0 ? pairs * (size_t)(C >> 2) : pairs * C), 256, 0, STREAM>>>(
-    pair, out, g, pairs * C, P(T + "/output_projection/bias", blk), P(T + "/gating_linear/bias", blk), C);
+    dst, out, g, pairs * C, P(T + "/output_projection/bias", blk), P(T + "/gating_linear/bias", blk), C);
 }
 // pair columns [b0, b0 + cnt) as rows: out[(b - b0) * L + q] = pair[q * L + b]
 __global__ void gatherColumnsK(const float* pair, float* out, int L, int C, size_t b0, size_t cnt) {
@@ -1849,7 +1861,7 @@ __global__ void addColumnsK(float* pair, const float* x, int L, int C, size_t b0
 // ending node's transposed copy of the pair (its rows are gathered from the columns, its mask read
 // transposed). In place it is safe: a row (column) chunk reads and writes only its own rows (columns).
 inline void triangleAttentionChunked(float* pair, const float* pairMask, int L, int C, const std::string& A, int blk,
-                                     bool starting, bool pairOnes) {
+                                     bool starting, bool pairOnes, float* dst) {
   size_t pairs = (size_t)L * L;
   AttnW w = attnWeights(A + "/attention", blk, C);
   int H = w.H, Wp = w.H * w.Dp, stride = (L + 7) / 8 * 8;
@@ -1887,10 +1899,10 @@ inline void triangleAttentionChunked(float* pair, const float* pairMask, int L, 
     flashGrid<half>(qkvg, bias, stride, pairOnes ? nullptr : pairMask, o, L, H, w.Dp, b0, bc, !starting,
                     1.f / sqrtf((float)w.D));
     if (starting) {
-      ltGemm(o, w.out, pair + b0 * L * C, false, rows, Wp, C, P(A + "/attention/output_b", blk), false, 1.f);
+      ltGemm(o, w.out, dst + b0 * L * C, false, rows, Wp, C, P(A + "/attention/output_b", blk), false, 1.f);
     } else {
       ltGemm(o, w.out, tmp, false, rows, Wp, C, P(A + "/attention/output_b", blk), false, 0.f);
-      addColumnsK<<<blocks(rows * C), 256, 0, STREAM>>>(pair, tmp, L, C, b0, bc);
+      addColumnsK<<<blocks(rows * C), 256, 0, STREAM>>>(dst, tmp, L, C, b0, bc);
     }
   }
 }
@@ -1902,7 +1914,7 @@ inline void triangleAttentionChunked(float* pair, const float* pairMask, int L, 
 // rows a chunk at a time.
 template <int C = 128>
 inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, const std::string& A, int blk,
-                                  bool starting, bool pairOnes) {
+                                  bool starting, bool pairOnes, float* dst) {
   size_t pairs = (size_t)L * L;
   AttnW w = attnWeights(A + "/attention", blk, C);
   int H = w.H, Wp = H * w.Dp, stride = (L + 7) / 8 * 8;
@@ -1949,8 +1961,8 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     // (an f32 pair on sm_12x too: there cuBLASLt runs that GEMM's bias-and-accumulate epilogue as a second kernel over the
     // pair - on Colab's RTX PRO 6000 54 calls of cublasLt's globalKernel a 2,500-residue pass, and timing its other
     // candidates found none without it)
-    if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, pair, false, pairs, Wp, C, ob, false, 1.f);
-    else gridOutRaw<C>(o, w.out, ob, pair, L, 0, pairs, tr, true, true);
+    if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, dst, false, pairs, Wp, C, ob, false, 1.f);
+    else gridOutRaw<C>(o, w.out, ob, dst, L, 0, pairs, tr, true, true);
     return;
   }
   {   // the bias, all of it before any row is attended (and before any is written): LN + the 16-column
@@ -1971,30 +1983,30 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
       gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, ccMajor() == 12);
     if (f8) flash8Run(qkvg, kv8, kv8 + rows * Wp, bias, stride, o, L, H, bc, scale, nullptr);
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, b0, bc, tr, scale);
-    if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, pair + b0 * L * C, false, rows, Wp, C, ob, false, 1.f);
-    else gridOutRaw<C>(o, w.out, ob, pair, L, b0 * L, rows, tr, true, true);
+    if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, dst + b0 * L * C, false, rows, Wp, C, ob, false, 1.f);
+    else gridOutRaw<C>(o, w.out, ob, dst, L, b0 * L, rows, tr, true, true);
   }
 }
 inline void triangleAttention(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
-                              bool starting, bool pairOnes = false) {
+                              bool starting, bool pairOnes, float* dst) {
   size_t pairs = (size_t)L * L;
   std::string A = S + (starting ? "triangle_attention_starting_node" : "triangle_attention_ending_node");
   int H = (int)dimW(A + "/attention/query_w", 2), D = (int)dimW(A + "/attention/query_w", 3);
   if (FAST && C == 128 && H * (D < 16 ? 16 : D) == 128 && H <= 16 && gridFusedFits(128)) {
-    triangleAttentionGrid<128>(pair, pairMask, L, A, blk, starting, pairOnes);
+    triangleAttentionGrid<128>(pair, pairMask, L, A, blk, starting, pairOnes, dst);
     return;
   }
   if (FAST && C == 64 && H * (D < 16 ? 16 : D) == 64 && H <= 16 && gridFusedFits(64)) {
-    triangleAttentionGrid<64>(pair, pairMask, L, A, blk, starting, pairOnes);
+    triangleAttentionGrid<64>(pair, pairMask, L, A, blk, starting, pairOnes, dst);
     return;
   }
   needF32Pair("af2 triangle attention (unfused)");
-  if (FAST && shortPair(pairs, C)) { triangleAttentionChunked(pair, pairMask, L, C, A, blk, starting, pairOnes); return; }
+  if (FAST && shortPair(pairs, C)) { triangleAttentionChunked(pair, pairMask, L, C, A, blk, starting, pairOnes, dst); return; }
   if (FAST && pairOnes && !starting) {
     half* xn = scratch<half>("ftatt.xn", pairs * C);
     layerNormH(pair, xn, pairs, C, A + "/query_norm", blk);
     const half* bias = pairBiasFast(xn, L, C, H, P(A + "/feat_2d_weights", blk), nullptr, true);
-    attentionCoreAcross(xn, L, L, C, A + "/attention", blk, bias, pair);
+    attentionCoreAcross(xn, L, L, C, A + "/attention", blk, bias, dst);
     return;
   }
   const float* x = pair; const float* mask = pairMask;
@@ -2007,7 +2019,7 @@ inline void triangleAttention(float* pair, const float* pairMask, int L, int C, 
     half* xn = scratch<half>("ftatt.xn", pairs * C);
     layerNormH(x, xn, pairs, C, A + "/query_norm", blk);
     const half* bias = pairBiasFast(xn, L, C, H, P(A + "/feat_2d_weights", blk), nullptr);
-    attentionCore(xn, L, L, C, A + "/attention", blk, mask, bias, pair, !starting);
+    attentionCore(xn, L, L, C, A + "/attention", blk, mask, bias, dst, !starting);
     return;
   }
   float* xn = scratch<float>("tatt.xn", pairs * C);
@@ -2017,7 +2029,7 @@ inline void triangleAttention(float* pair, const float* pairMask, int L, int C, 
   float* bias = scratch<float>("tatt.bias", pairs * H);
   pairBiasK<<<blocks(pairs * H), 256, 0, STREAM>>>(proj, nullptr, bias, L, H);
   float* out = scratch<float>("tatt.out", pairs * C);
-  gatedAttention(xn, L, L, C, A + "/attention", blk, H, D, mask, bias, out, pair, starting ? 0 : L, starting ? 0 : L);
+  gatedAttention(xn, L, L, C, A + "/attention", blk, H, D, mask, bias, out, dst, starting ? 0 : L, starting ? 0 : L);
 }
 
 inline void warmStackWeights(bool extraZeros = false, bool multimer = false, bool monomerTemplates = false) {
@@ -2087,8 +2099,24 @@ inline void warmStackWeights(bool extraZeros = false, bool multimer = false, boo
     }
   }
 }
+// Template blocks in the monomer attend before multiplying. The main and
+// extra stacks (and multimer templates) do the reverse. Transitions have rate 0.
+inline void triangleUpdates(float* pair, const float* mask, int L, int C, const std::string& S, int blk,
+                            bool ones, bool attentionFirst, const unsigned char* keep) {
+  auto update = [&](af2drop::Site site) {
+    af2drop::residual(pair, L, L, C, keep ? keep + (size_t)site * L * C : nullptr, site, PAIR16, false, [&](float* dst) {
+      if (site == af2drop::Outgoing || site == af2drop::Incoming)
+        triangleMultiplication(pair, mask, L, C, S, blk, site == af2drop::Outgoing, ones, dst);
+      else triangleAttention(pair, mask, L, C, S, blk, site == af2drop::Starting, ones, dst);
+    });
+  };
+  if (attentionFirst) { update(af2drop::Starting); update(af2drop::Ending); }
+  update(af2drop::Outgoing); update(af2drop::Incoming);
+  if (!attentionFirst) { update(af2drop::Starting); update(af2drop::Ending); }
+}
+
 // one Evoformer iteration of a stack: S is "evoformer/evoformer_iteration/" or ".../extra_msa_stack/"
-inline void evoformerBlock(Trunk& t, bool extraStack, int blk) {
+inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned char* keep) {
   const std::string S = extraStack ? "evoformer/extra_msa_stack/" : "evoformer/evoformer_iteration/";
   float* msa = extraStack ? t.extra : MSA16 ? t.msa16 : t.msa;
   int rowsN = extraStack ? t.E : t.N + t.T, C = extraStack ? 64 : 256;
@@ -2098,17 +2126,16 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk) {
   const bool skipMsa = extraStack && t.extraZeros;
   if (t.opmFirst) { PAIR16 = AF2_P16; outerProductMean(t, S, blk, msa, rowsN, C, mask); PAIR16 = false; }
   if (!skipMsa) {
-    PAIR16 = AF2_P16; msaRowAttention(t, S, blk, msa, rowsN, C, H, D, mask); PAIR16 = false;
+    PAIR16 = AF2_P16;
+    msaRowAttention(t, S, blk, msa, rowsN, C, H, D, mask, keep ? keep + (size_t)4 * t.L * 128 : nullptr);
+    PAIR16 = false;
     if (extraStack) msaColumnGlobalAttention(t, S, blk, msa, rowsN, C, mask);
     else msaColumnAttention(t, S, blk, msa, rowsN, C, H, D, mask);
     transition(msa, (size_t)rowsN * t.L, C, S + "msa_transition", blk);
   }
   PAIR16 = AF2_P16;
   if (!t.opmFirst) outerProductMean(t, S, blk, msa, rowsN, C, mask);
-  triangleMultiplication(t.pair, t.pairMask, t.L, 128, S, blk, true, t.pairOnes);
-  triangleMultiplication(t.pair, t.pairMask, t.L, 128, S, blk, false, t.pairOnes);
-  triangleAttention(t.pair, t.pairMask, t.L, 128, S, blk, true, t.pairOnes);
-  triangleAttention(t.pair, t.pairMask, t.L, 128, S, blk, false, t.pairOnes);
+  triangleUpdates(t.pair, t.pairMask, t.L, 128, S, blk, t.pairOnes, false, keep);
   transition(t.pair, (size_t)t.L * t.L, 128, S + "pair_transition", blk);
   PAIR16 = false;
 }

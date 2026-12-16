@@ -14,9 +14,23 @@
 // there) the kernel was 0.9% behind cuBLAS's GEMM plus the LN pass over 5CAJ's fold, and at 32 rows 3% behind. Ampere:
 // 101.8 -> 93.4 ms over the fold's 384 calls against the f32-staged form (three blocks an SM), byte-identical.
 #pragma once
+#include "dropout.cuh"
 constexpr float OLN_F8_SCALE = 16.f;      // (= f8m::XN_SCALE, fp8msa.cuh, which includes nothing of this file)
 namespace oln {
 constexpr int C = 256, R = 64, KC = 32, LDA = KC, LDW = C, LDV = C + 8, NTH = 256;
+// Shared across MSA rows. The next LayerNorm must see the masked
+// projection (including its bias) added to the original residual.
+struct RowMask {
+  const unsigned char* keep = nullptr;
+  int L = 0;
+  float scale = keep ? af2drop::scale<__nv_bfloat16>(af2drop::MsaRow) : 0.f;
+  __device__ void apply(float& a, float& b, size_t row, int col) const {
+    uchar2 m = *reinterpret_cast<const uchar2*>(keep + (row % L) * C + col);
+    // The projected, biased update enters the reference dropout as BF16.
+    a = m.x ? float(__nv_bfloat16(a)) * scale : 0.f;
+    b = m.y ? float(__nv_bfloat16(b)) * scale : 0.f;
+  }
+};
 constexpr size_t STG = (size_t)R * LDA * 2 + (size_t)KC * LDW * 2;
 constexpr size_t SMEM = 2 * STG > (size_t)R * LDV * 2 ? 2 * STG : (size_t)R * LDV * 2;
 __device__ __forceinline__ int swA(int r, int c) { return r * LDA + (c ^ (((r >> 1) & 3) << 3)); }
@@ -30,10 +44,10 @@ __device__ __forceinline__ void mma16816bf(float* d, const uint32_t* a, uint32_t
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #endif
 }
-template <class M, class TO, class TI = M, bool VG = false>
+template <class M, class TO, class TI = M, bool VG = false, bool Drop = false>
 __global__ void __launch_bounds__(oln::NTH, 2) outLnK(const TI* __restrict__ O, const TI* __restrict__ W,
     const float* __restrict__ bias, M* __restrict__ msa, const float* __restrict__ lnS,
-    const float* __restrict__ lnO, TO* __restrict__ xn, size_t rows) {
+    const float* __restrict__ lnO, TO* __restrict__ xn, size_t rows, oln::RowMask mask) {
   using namespace oln;
   constexpr bool BF = std::is_same_v<M, __nv_bfloat16>;
   constexpr bool BFI = std::is_same_v<TI, __nv_bfloat16>;
@@ -138,7 +152,9 @@ __global__ void __launch_bounds__(oln::NTH, 2) outLnK(const TI* __restrict__ O, 
     for (int h = 0; h < 2; ++h) {
       M2* p = reinterpret_cast<M2*>(V + (rg * 16 + g + 8 * h) * LDV + col);
       const float2 rf = ld2f(reinterpret_cast<const M*>(p));
-      const float a = acc[nt][2 * h] + bf.x + rf.x, b = acc[nt][2 * h + 1] + bf.y + rf.y;
+      float a = acc[nt][2 * h] + bf.x, b = acc[nt][2 * h + 1] + bf.y;
+      if constexpr (Drop) mask.apply(a, b, row0 + rg * 16 + g + 8 * h, col);
+      a += rf.x; b += rf.y;
       if constexpr (BF) *p = __floats2bfloat162_rn(a, b); else *p = __floats2half2_rn(a, b);
     }
   }
@@ -179,10 +195,10 @@ __global__ void __launch_bounds__(oln::NTH, 2) outLnK(const TI* __restrict__ O, 
     else *reinterpret_cast<uint4*>(xn + row * C + c0) = xo;
   }
 }
-template <class M, class TO, class TI = M, bool VG = false>
+template <class M, class TO, class TI = M, bool VG = false, bool Drop = false>
 __global__ void __launch_bounds__(128, 3) outLn16K(const TI* __restrict__ O, const TI* __restrict__ W,
     const float* __restrict__ bias, M* __restrict__ msa, const float* __restrict__ lnS,
-    const float* __restrict__ lnO, TO* __restrict__ xn, size_t rows) {
+    const float* __restrict__ lnO, TO* __restrict__ xn, size_t rows, oln::RowMask mask) {
   using namespace oln;
   constexpr int R16 = 16, NTH16 = 128;
   constexpr size_t STG16 = (size_t)R16 * LDA * 2 + (size_t)KC * LDW * 2;
@@ -278,7 +294,9 @@ __global__ void __launch_bounds__(128, 3) outLn16K(const TI* __restrict__ O, con
     for (int h = 0; h < 2; ++h) {
       M2* p = reinterpret_cast<M2*>(V + (g + 8 * h) * LDV + col);
       const float2 rf = ld2f(reinterpret_cast<const M*>(p));
-      const float a = acc[nt][2 * h] + bf.x + rf.x, b = acc[nt][2 * h + 1] + bf.y + rf.y;
+      float a = acc[nt][2 * h] + bf.x, b = acc[nt][2 * h + 1] + bf.y;
+      if constexpr (Drop) mask.apply(a, b, row0 + g + 8 * h, col);
+      a += rf.x; b += rf.y;
       if constexpr (BF) *p = __floats2bfloat162_rn(a, b); else *p = __floats2half2_rn(a, b);
     }
   }
@@ -317,17 +335,19 @@ __global__ void __launch_bounds__(128, 3) outLn16K(const TI* __restrict__ O, con
     else *reinterpret_cast<uint4*>(xn + row * C + c0) = xo;
   }
 }
-template <class M, class TO, class TI = M, bool VG = false>
+template <class M, class TO, class TI = M, bool VG = false, bool Drop = false>
 inline void outLn256(const TI* O, const TI* W, const float* bias, M* msa,
-                     const float* lnS, const float* lnO, TO* xn, size_t rows) {
+                     const float* lnS, const float* lnO, TO* xn, size_t rows, oln::RowMask mask = {}) {
+  if constexpr (!Drop && !VG) if (mask.keep)
+    return outLn256<M, TO, TI, VG, true>(O, W, bias, msa, lnS, lnO, xn, rows, mask);
   if (rows <= 2048) {
     constexpr size_t smem16 = 2 * ((size_t)16 * oln::LDA * 2 + (size_t)oln::KC * oln::LDW * 2);
-    outLn16K<M, TO, TI, VG><<<(unsigned)((rows + 15) / 16), 128, smem16, STREAM>>>(O, W, bias, msa, lnS, lnO, xn, rows);
+    outLn16K<M, TO, TI, VG, Drop><<<(unsigned)((rows + 15) / 16), 128, smem16, STREAM>>>(O, W, bias, msa, lnS, lnO, xn, rows, mask);
     return;
   }
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttr((outLnK<M, TO, TI, VG>), (int)oln::SMEM); attr = true; }
-  outLnK<M, TO, TI, VG><<<(unsigned)((rows + oln::R - 1) / oln::R), oln::NTH, oln::SMEM, STREAM>>>(O, W, bias, msa, lnS, lnO, xn, rows);
+  if (!attr) { smemAttr((outLnK<M, TO, TI, VG, Drop>), (int)oln::SMEM); attr = true; }
+  outLnK<M, TO, TI, VG, Drop><<<(unsigned)((rows + oln::R - 1) / oln::R), oln::NTH, oln::SMEM, STREAM>>>(O, W, bias, msa, lnS, lnO, xn, rows, mask);
 }
 // 🔴 THE FP8 PATH'S EMITTED ROWS ARE PRIVATE SCRATCH, NOT A SHARED FAMILY'S: they live from one module into the next
 // (the row attention's output into the column attention, the column attention's into the transition), and their

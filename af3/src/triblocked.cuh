@@ -77,7 +77,8 @@ struct TriBlockedW {
   const float *cnScale, *cnOffset; const half* wOut; const float* bOut; const half* wGate; const float* bGate;
 };
 inline void triangleBlockedHalf(float* pair, const float* mask, int L, int C, const TriBlockedW& w, bool outgoing,
-                                size_t chunk) {
+                                size_t chunk, float* dst = nullptr) {
+  if (!dst) dst = pair;
   int np = (L + 7) / 8 * 8; size_t cs = (size_t)np * np;
   const float one = 1.f, zero = 0.f;
   size_t per = std::max<size_t>(32, chunk / (4 * C));
@@ -113,7 +114,7 @@ inline void triangleBlockedHalf(float* pair, const float* mask, int L, int C, co
       ltGemm(ln, w.wOut, t1, false, cnt, C, C, w.bOut, false, 0.f);
       rect2LayerNormK<<<(unsigned)((cnt + 7) / 8), 256, 0, STREAM>>>(pair, mask, ln, nullptr, r, q0, cnt, L, C, w.lnScale, w.lnOffset);
       ltGemm(ln, w.wGate, t2, true, cnt, C, C, w.bGate, false, 0.f);
-      rect2GatedAddK<<<blocks(cnt * C), 256, 0, STREAM>>>(pair, t1, t2, r, q0, cnt, L, C);
+      rect2GatedAddK<<<blocks(cnt * C), 256, 0, STREAM>>>(dst, t1, t2, r, q0, cnt, L, C);
     }
   }
   releaseScratch({ "trib." });

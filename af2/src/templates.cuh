@@ -141,10 +141,7 @@ inline void templateEmbedding(float* pair, const float* pairMask, int L, bool pa
       tMask + (size_t)k * L * 37, frames, bbMask, w(0), w(1), w(2), w(3), w(4), w(5), w(6), w(7), bsum, qterm, act, L, C);
     int nb = (int)dimW(IT + "pair_transition/transition1/weights", 0);
     for (int b = 0; b < nb; ++b) {
-      triangleMultiplication(act, pairMask, L, C, IT, b, true, pairOnes);
-      triangleMultiplication(act, pairMask, L, C, IT, b, false, pairOnes);
-      triangleAttention(act, pairMask, L, C, IT, b, true, pairOnes);
-      triangleAttention(act, pairMask, L, C, IT, b, false, pairOnes);
+      triangleUpdates(act, pairMask, L, C, IT, b, pairOnes, false, nullptr);
       transition(act, pairs, C, IT + "pair_transition", b);
     }
     if (T == 1) {
@@ -288,24 +285,28 @@ __global__ void templatePointAttentionK(const float* q, const float* k, const fl
     out[p * W + h * D + d] = a / sum;
   }
 }
-inline void templateEmbeddingMonomer(float* pair, const float* pairMask, int L, int T, bool pairOnes = false) {
+inline std::string monomerTemplateStack() {
+  return "evoformer/template_embedding/single_template_embedding/template_pair_stack/__layer_stack_no_state/";
+}
+inline int monomerTemplateBlocks() {
+  return (int)dimW(monomerTemplateStack() + "pair_transition/transition1/weights", 0);
+}
+inline void templateEmbeddingMonomer(float* pair, const float* pairMask, int L, int T, bool pairOnes = false,
+                                      const af2drop::Masks& masks = {}) {
   const std::string TE = "evoformer/template_embedding/", S = TE + "single_template_embedding/";
-  const std::string PS = S + "template_pair_stack/__layer_stack_no_state/";
+  const std::string PS = monomerTemplateStack();
   const int C = 64, Cz = 128;
   size_t pairs = (size_t)L * L;
   if (T > 8) { fprintf(stderr, "at most 8 templates\n"); lfExit(1); }
   float* reps = scratch<float>("mtmpl.reps", (size_t)T * pairs * C);
-  int nb = (int)dimW(PS + "pair_transition/transition1/weights", 0);
+  int nb = monomerTemplateBlocks();
   for (int k = 0; k < T; ++k) {
     float* act = reps + (size_t)k * pairs * C;
     templatePairInputMonomerK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(Idev("t/aatype") + (size_t)k * L,
       W("t/positions") + (size_t)k * L * 37 * 3, W("t/mask") + (size_t)k * L * 37,
       P(S + "embedding2d/weights"), P(S + "embedding2d/bias"), act, L, C);
     for (int b = 0; b < nb; ++b) {        // the MONOMER's order: both attentions, then both multiplications
-      triangleAttention(act, pairMask, L, C, PS, b, true, pairOnes);
-      triangleAttention(act, pairMask, L, C, PS, b, false, pairOnes);
-      triangleMultiplication(act, pairMask, L, C, PS, b, true, pairOnes);
-      triangleMultiplication(act, pairMask, L, C, PS, b, false, pairOnes);
+      triangleUpdates(act, pairMask, L, C, PS, b, pairOnes, true, masks.block(k * nb + b));
       transition(act, pairs, C, PS + "pair_transition", b);
     }
     if (FAST && T == 1) {

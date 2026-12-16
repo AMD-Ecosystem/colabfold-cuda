@@ -46,12 +46,16 @@ inline FILE* processErr() { return stderr; }
 #define stdout (::lfio::log ? ::lfio::log : ::lfio::processOut())
 #define stderr (::lfio::log ? ::lfio::log : ::lfio::processErr())
 #define printf(...) std::fprintf(stdout, __VA_ARGS__)
+#include "../../cpp/featurise/af2_seed.h"
 #include "../../cpp/featurise/standalone_api.h"
 #include <sys/stat.h>
 #include <unistd.h>
 #include <thread>
 #include <cerrno>
 #include "templates.cuh"
+#ifdef AF2_DROPOUT_TEST
+#include "dropout_test.cuh"
+#endif
 #include "../../cpp/featurise/ptm.h"   // (the pTM family's one definition: AF3's chain-level scores, every port's)
 #include "structure.cuh"
 #include "../../cpp/structure.h"
@@ -429,20 +433,47 @@ static double caPairChange(const std::vector<float>& a, const std::vector<float>
 // <stem>_relaxed.pdb - natively, on this GPU (omm/relax/relax_lib.cu)
 namespace omm_relax { std::string relaxPdbText(const std::string& pdb, int maxOuter, int maxIterations, unsigned seed, std::string& summary); }
 static LF_TLS bool RELAX = false;
+struct DropoutOptions {
+  bool enabled = false;
+  long long seed = -1;    // prepared input's seed, else zero
+  bool setSeed(const char* s) {
+    if (lf::parseAf2DropoutSeed(s, seed)) return true;
+    fprintf(stderr, "expected one --seed=N between 0 and 4294967295\n");
+    return false;
+  }
+};
+
 static int foldInput(const std::string& oracle, const std::string& out, int recycles, bool profile, bool warm,
-                     std::chrono::steady_clock::time_point t0) {
+                     std::chrono::steady_clock::time_point t0, DropoutOptions dropout = {}) {
   Trunk t{};
   t.L = (int)M.meta("meta/tokens"); t.N = (int)M.meta("meta/msa_rows"); t.E = (int)M.meta("meta/extra_rows");
   t.opmFirst = M.flag("meta/opm_first");
   int templates = (int)M.meta("meta/templates", 0);
   bool multimer = M.flag("meta/multimer");
+  if (dropout.enabled && multimer) {
+    fprintf(stderr, "--use-dropout is supported only for AF2 monomers\n");
+    return 1;
+  }
+  if (!dropout.enabled && dropout.seed >= 0) {
+    fprintf(stderr, "--seed on prepared features requires --use-dropout\n");
+    return 1;
+  }
+  unsigned seed = 0;
+  if (dropout.enabled) {
+    double value = dropout.seed >= 0 ? dropout.seed : M.meta("meta/dropout_seed", 0);
+    if (!(value >= 0 && value <= 4294967295. && std::floor(value) == value)) {
+      fprintf(stderr, "invalid meta/dropout_seed in prepared input\n");
+      return 1;
+    }
+    seed = (unsigned)value;
+  }
   bool monomerTemplates = !multimer && templates > 0 && M.has("w/evoformer/template_embedding/attention/query_w");
   if (!multimer && templates > 0 && !monomerTemplates) {
     fprintf(stderr, "this checkpoint has no template embedder (models 3 to 5 are template-free): fold without --template\n");
     return 1;
   }
-  // a template's single features become MSA rows - where the weights carry their embedder: the page's
-  // published bundles do not (its AF2 folds a template through the pair term alone), DeepMind's do
+  // Template torsions become extra MSA rows when the checkpoint carries the single embedder.
+  // The template pair stack uses its own masks even for a bundle with no single embedder.
   if ((multimer || monomerTemplates) && M.has("w/evoformer/template_single_embedding/weights")) t.T = templates;
   int passes = (int)M.meta("meta/passes");
   if (recycles >= 0) passes = std::min(passes, recycles + 1);
@@ -490,6 +521,12 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
          L, t.N, t.E, passes, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
   int extraBlocks = warm ? 1 : (int)dimW("evoformer/extra_msa_stack/msa_transition/transition1/weights", 0);
   int mainBlocks = warm ? 1 : (int)dimW("evoformer/evoformer_iteration/msa_transition/transition1/weights", 0);
+  af2drop::Masks extra{}, main{}, tmpl{};
+  if (dropout.enabled) {
+    extra.reserve("dropout.extra", L, 128, 64, extraBlocks);
+    main.reserve("dropout.main", L, 128, 256, mainBlocks);
+    if (monomerTemplates) tmpl.reserve("dropout.template", L, 64, 0, templates * monomerTemplateBlocks());
+  }
   if (warm) passes = 1;
   StructureOut so{};
   float* plddtLogits = nullptr; float* paeLogits = nullptr;
@@ -500,7 +537,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   auto rest = [&](bool check, int pass) {
     memReport("embedded");
     if (multimer) templateEmbedding(t.pair, t.pairMask, L, t.pairOnes);
-    else if (monomerTemplates) templateEmbeddingMonomer(t.pair, t.pairMask, L, templates, t.pairOnes);
+    else if (monomerTemplates) templateEmbeddingMonomer(t.pair, t.pairMask, L, templates, t.pairOnes, tmpl);
     if (tight) releaseScratch({ "tmpl.", "mtmpl." });      // (the triangle, attention and transition buffers cannot reuse these slots)
     if (t.T > 0) {
       templateRows(L, t.T, multimer, t.msa + (size_t)t.N * L * 256, const_cast<float*>(t.msaMask) + (size_t)t.N * L);
@@ -514,7 +551,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("embed pair", t.pair, pairs * 128, "o/embed/pair");
     }
     for (int b = 0; b < extraBlocks; ++b) {
-      evoformerBlock(t, true, b);
+      evoformerBlock(t, true, b, extra.block(b));
       if (check && b == 0) checkOracle("extra block 0 pair", t.pair, pairs * 128, "o/extra1/pair");
     }
     if (check) checkOracle("extra stack pair", t.pair, pairs * 128, "o/extra/pair");
@@ -540,7 +577,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       }
     }
     for (int b = 0; b < mainBlocks; ++b) {
-      evoformerBlock(t, false, b);
+      evoformerBlock(t, false, b, main.block(b));
       if (check && b == 0) {
         checkOracle("evoformer block 0 msa", t.msa, (size_t)t.N * L * 256, "o/evo1/msa");
         checkOracle("evoformer block 0 pair", t.pair, pairs * 128, "o/evo1/pair");
@@ -625,6 +662,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   // nothing hides a capture there: such a fold runs pass 1 too and captures while the GPU runs THAT, one replay fewer.
   // (Was: 8 passes and up, a capture at pass 1 measured against a cold fold.)
   bool graphs = !saveEmbeddings && oracle.empty() && (passes >= 2 || warm);
+#ifdef AF2_DROPOUT_TEST
+  if (getenv("AF2_TEST_NO_GRAPH")) graphs = false;
+#endif
   static LF_TLS std::array<int, 6> lastShape{};
   const std::array<int, 6> shape{ t.L, t.N, t.E, t.T, templates, (int)multimer };
   const int capturePass = warm || shape == lastShape ? 0 : 1;
@@ -752,6 +792,14 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   };
   for (int pass = 0; pass < passes; ++pass) {
     bool check = pass == 0 && !oracle.empty();
+    // The graph captures mask addresses, never RNG state. Refill on the
+    // fold's stream before every pass, including each graph replay.
+    extra.draw(seed, pass, af2drop::Extra);
+    main.draw(seed, pass, af2drop::Main);
+    tmpl.draw(seed, pass, af2drop::Template);
+#ifdef AF2_DROPOUT_TEST
+    if (dropout.enabled) af2drop::probe(out, pass, extra, main, tmpl);
+#endif
     embed(t, pass, prevRow, prevPair, prevPos);
     // (the embedding's own buffers, on a card short of room - not its two masks, which the stacks read)
     if (tight) releaseScratch({ "emb.dgram", "emb.dgl", "emb.prevln", "emb.rel", "emb.rell", "emb.tmp", "emb.extraFeat" });
@@ -763,6 +811,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       if (settled(pass)) break;
       continue;
     }
+#ifdef AF2_DROPOUT_TEST
+    printf("test: graph replay pass %d\n", pass);
+#endif
     CK(cudaGraphLaunch(graph, STREAM));
     tapPass(pass);
     if (settled(pass)) break;
@@ -934,7 +985,8 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 static LF_TLS bool DETACH = false;
 static LF_TLS bool IN_MULTI = false;     // a thread of --multi: serving ends by returning, not by ending the process
 static int foldMain(int argc, char** argv) {
-  if (argc < 2) { fprintf(stderr, "usage: af2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--recycles=N]\n"); return 1; }
+  if (argc < 2) { fprintf(stderr, "usage: af2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--recycles=N] [--use-dropout [--seed=N]]\n"); return 1; }
+  DropoutOptions dropout;
   std::string weights, bundleDir, oracle, out = "fold.pdb", warmShape, serveDir; int recycles = -1; bool profile = false, waitInput = false, waitForever = false;
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast, which names the default, is still accepted)
   { bool ex = false, fa = false;
@@ -949,6 +1001,8 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--embeddings-only")) saveEmbeddings = embeddingsOnly = true;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
     else if (!strncmp(argv[i], "--recycles=", 11)) recycles = atoi(argv[i] + 11);
+    else if (!strcmp(argv[i], "--use-dropout")) dropout.enabled = true;
+    else if (!strncmp(argv[i], "--seed=", 7)) { if (!dropout.setSeed(argv[i] + 7)) return 1; }
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact")) {}   // (above)
     else if (!strncmp(argv[i], "--tolerance=", 12)) TOLERANCE = atof(argv[i] + 12);
@@ -976,6 +1030,10 @@ static int foldMain(int argc, char** argv) {
       lf::weights::Shapes S; S.shape = shapes;
       return lf::weights::af2BlobWeightLines(S);
     });
+  if (dropout.enabled && M.flag("meta/multimer")) {
+    fprintf(stderr, "--use-dropout is supported only for AF2 monomers\n");
+    return 1;
+  }
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   // short of room (shortPair) as AF3 decides it from Ampere on: when 18x the f32 pair does not fit the room this process
   // had at its first ask, where a 64th of the card sent a fold to the f32 pair and its blocked forms from ~1,700 residues
@@ -1016,17 +1074,20 @@ static int foldMain(int argc, char** argv) {
   }
   if (!serveDir.empty()) {
     // (the input argument is unused: each job names its own) - the job's flags, a fold's own settings as a cold fold
-    // takes them: --out, --recycles, --tolerance, --frames, --raw-confidences, and the precision where it is the
+    // takes them: --out, --recycles, --tolerance, --use-dropout, --seed, --frames, --raw-confidences, and the precision where it is the
     // server's. 🔴 ANY OTHER FLAG IS REFUSED BY NAME: this loop had no else, and a flag it did not know folded as
     // though it were not there
     const double tolerance0 = TOLERANCE; const bool raw0 = RAW_CONFIDENCES, relax0 = RELAX;
     serveJobs(serveDir, "af2", [&](const std::string& input, const std::vector<std::string>& flags) {
+      DropoutOptions jobDropout{dropout.enabled};
       std::string jobOut = "fold.pdb"; int jobRecycles = -1; TOLERANCE = tolerance0; RAW_CONFIDENCES = raw0; RELAX = relax0; FRAMES_DIR.clear();
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) jobOut = f.substr(6);
         else if (!f.compare(0, 11, "--recycles=")) jobRecycles = atoi(f.c_str() + 11);
         else if (!f.compare(0, 12, "--tolerance=")) TOLERANCE = atof(f.c_str() + 12);
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
+        else if (f == "--use-dropout") jobDropout.enabled = true;
+        else if (!f.compare(0, 7, "--seed=")) { if (!jobDropout.setSeed(f.c_str() + 7)) return 1; }
         else if (f == "--raw-confidences") RAW_CONFIDENCES = true;
         else if (f == "--relax") RELAX = true;
         else if (f == "--fast" || f == "--exact") {
@@ -1038,14 +1099,16 @@ static int foldMain(int argc, char** argv) {
         }
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --recycles, "
-                          "--tolerance, --frames, --raw-confidences, --relax); the rest are the server's, given when it starts\n", f.c_str());
+                          "--tolerance, --use-dropout, --seed, --frames, --raw-confidences, --relax); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
         }
       }
+      // A server seed is a default for stochastic jobs. A seed on the job itself still requires dropout.
+      if (jobDropout.enabled && jobDropout.seed < 0) jobDropout.seed = dropout.seed;
       if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
       M.load(input);
-      int code = foldInput("", jobOut, jobRecycles, false, false, std::chrono::steady_clock::now());
+      int code = foldInput("", jobOut, jobRecycles, false, false, std::chrono::steady_clock::now(), jobDropout);
       CK(cudaStreamSynchronize(STREAM));
       forgetEntries(M.unload(seg));
       return code;
@@ -1063,7 +1126,7 @@ static int foldMain(int argc, char** argv) {
   }
   M.load(argv[1]);
   if (!oracle.empty()) M.load(oracle);
-  int rc = foldInput(oracle, out, recycles, profile, false, t0);
+  int rc = foldInput(oracle, out, recycles, profile, false, t0, dropout);
   if (DETACH && rc == 0) { printf("af2: done\n"); fflush(stdout); fflush(stderr); fclose(stdout); }
   return rc;
 }
@@ -1093,6 +1156,10 @@ static int multiMain(int argc, char** argv) {
   finish(0);
 }
 int main(int argc, char** argv) {
+#ifdef AF2_DROPOUT_TEST
+  if (argc == 2 && !strcmp(argv[1], "--test-dropout")) return af2drop::unitTest();
+#endif
+  lf::standalone::AF2_DROPOUT = true;
   processSettings(argc, argv);      // (the process's own flags, out of argv: common.cuh)
   if (argc > 1 && !strcmp(argv[1], "--multi")) return multiMain(argc, argv);
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("af2", argc, argv, foldMain);

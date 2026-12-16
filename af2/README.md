@@ -83,6 +83,46 @@ carries any of them is refused by name rather than folded without it, and so are
 
 Monomer models 3–5 have no template embedder and refuse template inputs.
 
+## Inference-time dropout
+
+`--use-dropout` enables ColabFold's `eval_dropout` for monomer models 1–5. It is off by default,
+including with `--defaults`. Models 1 and 2 can use zero to four templates. AlphaFold-Multimer
+rejects this option. Both the usual fast path and `--exact` support it.
+
+For five samples per template-enabled model, supply the same query sequence, alignment and templates
+on each call. Here `query.a3m` starts with a FASTA header and the full query on the next line.
+
+```bash
+Q=$(sed -n '2p' query.a3m)
+for model in 1 2; do
+  for seed in 7 8 9 10 11; do
+    ./cf-af2 --model=model_${model}_ptm --sequence="$Q" --a3m=query.a3m \
+      --template=closed.cif:A@0,open.cif:A@0 --use-dropout --seed=$seed \
+      --out=model_${model}_seed_${seed}.pdb
+  done
+done
+```
+
+With dropout enabled, give at most one `--seed=N` (decimal digits, 0 to 4294967295).
+The existing CIF job reader caps seeds at 2147483647. A command-line seed takes precedence
+over the first `modelSeeds` entry in a job JSON, with 0 as the fallback. The same number still
+seeds alignment preparation. An independent Philox stream supplies new masks for each pass, stack, block,
+template slot and operation. Repeating a prediction with the same seed and settings on the same setup
+reuses that sequence. Use a different seed for the next sample. Native masks need not match JAX's for
+the same number.
+
+To vary only network dropout, reuse a prepared input directory. Pass `--use-dropout --seed=N` to
+the fold or to an individual `--serve` job. Without an override, the fold uses the seed saved by
+`af2-featurise --use-dropout`, or 0 for an older input. Stored seeds alone never enable dropout.
+For a mixture of enabled and disabled jobs, start the server without `--use-dropout`.
+A server `--seed=N` then applies only to jobs requesting dropout. A job can override that seed
+without changing the default for subsequent jobs.
+
+For numerical comparisons, use identical prepared features, weights and masks.
+`--exact` keeps the recycled state in float32. ColabFold 1.5.5 normally rounds it to float16
+between passes, and its default inference precision differs from the native fast path.
+See the [dropout tests](../dev/af2-dropout.md) for a reproducible mask comparison.
+
 ## Options
 
 | flag | default | |
@@ -91,6 +131,7 @@ Monomer models 3–5 have no template embedder and refuse template inputs.
 | `--save-embeddings`, `--embeddings-only` | | save the [embeddings](#output) with the fold or stop after the trunk (fixed recycles, without frames, server or oracle) |
 | `--save-distogram` | | also write the distogram head's probabilities (see [Output](#output)), as AlphaFold 3's flag of the same name |
 | `--recycles=N` | 3 | N+1 passes through the network |
+| `--use-dropout` | off | inference-time dropout for monomers, seeded by `--seed=N` |
 | `--tolerance=<A>` | off | stop early once a pass moves the structure less than this (ColabFold's rule, from the second pass on) |
 | `--defaults` | | ColabFold 1.6.3's own settings for the model where the command sets none (`cpp/featurise/run_defaults.h`, from AlphaFold's `config.py`): monomer models 3 recycles, no early stop, 512 MSA rows and 5,120 extra (models 1, 3, 4) or 1,024 (2, 5); multimer v3 models 20 recycles, stopping at 0.5 A, 508 rows and 2,048 extra (models 1-3) or 1,152 (4, 5). ColabFold folds all five models and ranks them; this folds the one `--model` names. With a template ColabFold takes models 1 and 2 to 508 rows, which this does not |
 | `--frames=<dir>` | | write every pass's result as it lands (see "Watching a fold") |
