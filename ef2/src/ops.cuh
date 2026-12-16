@@ -10,12 +10,12 @@ inline bool FAST = false;
 inline bool GEMM16 = false;
 
 // ---------------------------------------------------------------- weights
-// "f/<bundle name>" (the folding bundle) or "c/<bundle name>" (ESM-C); dims from "#k"
+// "f/<walk name>" (the folding network) or "c/<record name>" (ESM-C); dims from "#k"
 inline size_t dimOf(const std::string& key, int k) { return (size_t)M.meta(key + "#" + std::to_string(k)); }
 inline const float* F(const std::string& name) { return W("f/" + name); }
 inline const half* Fh(const std::string& name) { return Wh("f/" + name); }
-// the tower asks for a tensor by an exported bundle's name, blocks/<layer>/<module>/<leaf>; af3-any-model's ESM-C blob
-// (lm/esmc.bin.zst, read as published) names it esmc/blocks/<module>/<layer>/<leaf>, and esmc/<name> outside the blocks
+// the tower asks for a tensor as blocks/<layer>/<module>/<leaf>; af3-any-model's ESM-C blob (lm/esmc*.bin.zst, read as
+// published) names it esmc/blocks/<module>/<layer>/<leaf>, and esmc/<name> outside the blocks
 inline std::string towerKey(const std::string& name) {
   if (M.has("c/" + name) || !M.has("c/esmc/embed/weights")) return "c/" + name;
   if (!name.rfind("blocks/", 0)) {

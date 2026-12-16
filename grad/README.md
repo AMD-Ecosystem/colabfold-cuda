@@ -82,9 +82,12 @@ grad/train-of3 --bundle=<bundle directory> --examples=work/6mrr/example.txt \
 
 ## Input
 
-- **Weights** (`--bundle=<dir>`): a LocalFold bundle directory (a `manifest.json` and its shards, such as
-  `model-openbind0-f32`, the default) or an af3-any-model weights directory as `fetch-weights` downloads it. The
-  measurements here use float32 bundles; the RTX PRO 6000 runs used the int8 weights. Nothing is downloaded by the trainer.
+- **Weights** (`--bundle=<dir>`): an af3-any-model weights directory holding one `<model>[.fp16|.int8].bin.zst` -
+  `fetch-weights` downloads the int8 file; the float32 one (`<model>.bin.zst`, published for every family but
+  AlphaFold 3) is the one to hold a gradient against an oracle. The measurements here were taken on LocalFold's
+  float32 bundles, which no binary reads any more (the same weights); the RTX PRO 6000 runs used the int8 weights.
+  Nothing is downloaded by the trainer. (`test-ef2`, `test-ef2trunk --parcae=` and `test-plm` read a LocalFold
+  export's tensor names and do not run on a blob until they go through the ports' walks.)
 - **Examples** (`--examples=<file>`, required): one line per datapoint,
   `input truth [resolution=X] [weight=W] [preferred=i[,j]] [perms=P] [set=S]`, drawn by weight. `input` is a
   featurised input directory, `truth` the atom coordinates. `set=` is the dataset the line belongs to: `pdb`,

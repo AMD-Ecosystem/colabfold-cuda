@@ -2,8 +2,9 @@
 // trunk (AF3's pair track, minus its grid attention and single track), the distogram and the
 // diffusion sampler - each stage held to biohub's own forward on the same input (oracle.py).
 //
-//   ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--fast]
-//   ef2 <input dir> --fold-bundle=<dir> --esmc-bundle=<dir> ...   (the page's bundles, read as they are)
+//   ef2 <input dir> --fold-bundle=<dir> --esmc-bundle=<dir> [--out=fold.pdb]   (af3-any-model's esmfold2/<name> and
+//                                                                              lm/esmc*.bin.zst, read as published)
+//   ef2 <input dir> --weights=<dir> [--oracle=<dir>] ...   (a float32 export in model.idx/model.bin, for the oracles)
 #include "../../cpp/featurise/standalone_api.h"
 #include "inference.cuh"
 #include "../../plm/export.cuh"
@@ -142,18 +143,15 @@ static int foldInput(const Opts& o, bool warm) {
   CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
   int T = (int)M.meta("meta/tokens");
   buildBonds(T);
-  const bool residentTower = M.has("c/blocks/0/fc2/weightsT");      // (ESM-C 6B exported: [out, in], resident int8)
   // (af3-any-model's ESM-C blob carries no header: its shapes say the tower - 80 blocks of 2560, heads of 64)
-  const bool blobTower = M.has("c/esmc/embed/weights");
   int blobLayers = 0;
-  while (blobTower && M.has("c/esmc/blocks/qkv/" + std::to_string(blobLayers) + "/weights")) ++blobLayers;
+  while (M.has("c/esmc/blocks/qkv/" + std::to_string(blobLayers) + "/weights")) ++blobLayers;
   // the residual scale is the architecture's, sqrt(layers / 36) (esm's EsmcTransformerStack; biohub's 300M runs
   // 0.912871): derived, not read - tools/export_esmc_model.py wrote 1.0 for every tower and the published 300M bundle
   // carries it (its language-model pair 8.1e-3 from biohub's with 1.0, 2.2e-3 derived, on Metal: metal/README.md)
-  const int layers = blobTower ? blobLayers : (int)M.meta("meta/layers");
-  const int width = blobTower ? (int)dimOf("c/esmc/embed/weights", 1) : (int)M.meta("meta/width");
-  Esmc e{(int)M.meta("meta/lm_rows"), width, blobTower ? width / 64 : (int)M.meta("meta/heads"),
-         residentTower ? (int)dimOf("c/blocks/0/fc2/weightsT", 1) : (int)dimOf(towerKey("blocks/0/fc2/weights"), 0),
+  const int layers = blobLayers;
+  const int width = (int)dimOf("c/esmc/embed/weights", 1);
+  Esmc e{(int)M.meta("meta/lm_rows"), width, width / 64, (int)dimOf(towerKey("blocks/0/fc2/weights"), 0),
          layers, (int)M.meta("meta/pairChannels"), (float)sqrt(layers / 36.0)};
   say("ESMFold2: %d tokens, %d atoms, %d tower rows\n", T, (int)M.meta("meta/atoms"), e.rows);
   bool check = !oracle.empty() && !warm;
@@ -235,7 +233,7 @@ static int foldInput(const Opts& o, bool warm) {
   const bool streamZ = !check && (split || (!parcae && shortHere));
   float* lmZ = streamZ ? nullptr : dalloc((size_t)T * T * e.pair);
   auto t0 = std::chrono::steady_clock::now();
-  const bool towerCodes = residentTower || towerResident("blocks/0/fc2/weights");   // (the tower held as int8 codes: the export's or the blob's)
+  const bool towerCodes = towerResident("blocks/0/fc2/weights");   // (the tower held as int8 codes, as the blob stores it)
   if (towerCodes && M.residentParked()) {      // (the last fold parked the tower: back from its shards)
     M.unparkResident();
     say("tower back on the device in %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -271,24 +269,7 @@ static int foldInput(const Opts& o, bool warm) {
   // with it held: 6.4 GB of codes beside four 2.3 GB pairs)
   // (never in the warm-up: it runs while the tower is still being copied up, and freeing the copy under the upload
   // killed the process - "cannot put a model.bin on the device" - whenever room was short and the upload slow)
-  // several GPUs fold once, and the sharded trunk's triangle wants the room: the tower's matrices leave the device -
-  // its f16 mirror, and its f32 copies where --fast did not drop them (1.15 GB a GPU at 16,549 tokens)
-  if (mg::WORLD > 1 && !residentTower && !check && M.has("c/blocks/0/qkv/weights")) {
-    size_t f0, f1, t; deviceMemInfo(&f0, &t);
-    const int seg = M.at("c/blocks/0/qkv/weights").seg;
-    CK(cudaDeviceSynchronize());
-    auto& mirrors = M.segs[seg].halfMirrors;
-    for (auto& [g, h] : mirrors) CK(cudaFree(h));
-    mirrors.clear();
-    for (auto w = WH_AT.begin(); w != WH_AT.end();)
-      if (!w->first.rfind("c/", 0)) { WH.erase(w->first); WH_MIRROR.erase(w->first); w = WH_AT.erase(w); } else ++w;
-    if (M.segs[seg].device) compactWeights(seg, [](const std::string& k) { return !k.rfind("c/blocks/", 0) && towerHalf(k); });
-    deviceMemInfo(&f1, &t);
-    say("tower's matrices off the device: %.2f GB\n", (f1 - f0) / 1e9);
-  }
-  // (af3-any-model's tower blob is resident codes too - 6.4 GB under other names than the exported tower's, so this
-  //  rule never saw it: it sat idle through the trunk, on one card and on every rank of several, where 23,000 tokens
-  //  on 8 x 80 GB ran out 0.13 GB short. Several GPUs fold once and always give it back)
+  // (several GPUs fold once and always give it back: 23,000 tokens on 8 x 80 GB ran out 0.13 GB short with it held)
   if (towerCodes && !warm && (split || towerLent || !roomFor(3 * (size_t)T * T * e.pair * 4, { "tower.w16" }))) {
     releaseScratch({ "tower.", "esmc." });
     if (!streamZ) releaseScratch({ "shim." });     // (a streamed z_init reads shim.tokens later)
@@ -647,7 +628,7 @@ static int foldMain(int argc, char** argv) {
   // and its first denoiser call 1.1e-4 from the oracle, where in float32 both are 1e-6 (README, "Exactness")
   if (!FAST && !oracle.empty()) ATOM_BF16 = false;
   if (weights.empty() == (foldBundle.empty() || esmcBundle.empty())) {
-    fprintf(stderr, "--weights=<dir> (LocalFold's tools/native-ref/ef2/export_weights.mjs), or --fold-bundle=<dir> and --esmc-bundle=<dir>\n");
+    fprintf(stderr, "--fold-bundle=<dir> and --esmc-bundle=<dir> (af3-any-model's files), or --weights=<dir> (a float32 export)\n");
     return 1;
   }
   auto tStart = std::chrono::steady_clock::now();
@@ -655,11 +636,11 @@ static int foldMain(int argc, char** argv) {
   M.hostOnly.insert("token_bonds");                   // (BONDS: its rows' bonded columns, built per fold)
   if (!weights.empty()) M.load(weights);
   else {
-    // a folding model: an exported bundle, or af3-any-model's esmfold2/<name>.bin.zst (its shim beside it, <name>.lm.npz)
-    // read as published through its generated walk (walks.inc, ef2/make_walk.py); the tower an exported bundle or the
-    // blob lm/esmc.bin.zst, its int8 blocks resident either way
-    if (std::string blob = findBlob(foldBundle); blob.empty()) M.loadBundle(foldBundle, "f");
-    else {
+    // a folding model: af3-any-model's esmfold2/<name>.bin.zst (its shim beside it, <name>.lm.npz) read as published
+    // through its generated walk (walks.inc, ef2/make_walk.py); the tower the blob lm/esmc*.bin.zst, its int8 blocks
+    // resident
+    {
+      const std::string blob = findBlob(foldBundle);
       std::string base = blob.substr(blob.rfind('/') + 1);
       base.resize(base.size() - 8);
       // (af3-any-model's int8 form of a blob - <name>.int8.bin.zst, as the AF3 lineage's - holds the same records
@@ -677,7 +658,7 @@ static int foldMain(int argc, char** argv) {
         return small ? walk_esmfold2_small(shapes, base == "esmfold2_lm600m") : *walk;
       });
     }
-    M.loadBundle(esmcBundle, "c", nullptr, "", findBlob(esmcBundle).empty() ? "blocks/" : "esmc/blocks/");
+    M.loadBundle(esmcBundle, "c", nullptr, "esmc/blocks/");
   }
   const int weightSegs = (int)M.segs.size();
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
@@ -730,19 +711,10 @@ static int foldMain(int argc, char** argv) {
     // blocks: only a very large input makes them big enough to be shared)
     SHARED_NESTED = { { "dc.", "dtr." }, { "dn.", "atom." }, { "dn.", "tb." }, { "embed.", "atom." } };
   }
-  // --fast: the f16 mirrors made now (the ESM-C tower's, the folding bundle's), and the tower's matrices'
-  // f32 copy dropped from the device - 2.2 GB, read only through the mirror on this path
-  size_t dropped = 0;
-  if (FAST) {
-    Wh("f/blocks/0/pairTransition/transition1");
-    if (M.has("c/blocks/0/qkv/weights")) {           // (a resident tower has no float32 copy to drop)
-      Wh("c/blocks/0/qkv/weights");
-      dropped = compactWeights(M.at("c/blocks/0/qkv/weights").seg, towerHalf);
-    }
-  }
+  // --fast: the folding network's f16 mirrors made now (the tower is int8 codes, expanded a GEMM at a time)
+  if (FAST) Wh("f/blocks/0/pairTransition/transition1");
   if (profile) {          // (--profile: the start-up's times too)
     auto now = std::chrono::steady_clock::now();
-    printf("tower f32 copies dropped: %.2f GB\n", dropped / 1e9);
     printf("context %.0f ms, weights up%s %.0f ms\n", std::chrono::duration<double, std::milli>(tCtx - tStart).count(),
            warming ? " and warm-up" : "", std::chrono::duration<double, std::milli>(now - tCtx).count());
   }

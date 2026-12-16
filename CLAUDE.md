@@ -21,7 +21,7 @@ work here and the traps that cost time more than once.
 - **Still shared by hand, byte for byte:** `af2/gate.py` (whose header differs on the Metal side), `ef2/gate.py`,
   `rfd4p/gate.py`, `af3/score.py`, `af3/bonds.py`, `served.py` and `gate_baseline.py`, which Metal runs as they are -
   a change to one is made in both repositories (`diff` them before committing).
-- **Generated, not edited:** `cpp/featurise/tables.inc`, `dialects.inc`, `bundles.inc` and `crosslinkers.inc` are
+- **Generated, not edited:** `cpp/featurise/tables.inc`, `dialects.inc` and `crosslinkers.inc` are
   written by LocalFold's `tools/gen-native-featuriser-tables.mjs`, whose staleness gate is there.
 - **Weights:** `~/.cache/localfold`, or `--weights-dir`, for every binary and both backends.
 - **A change is gated here, then LocalFold bumps its `cuda/` pin** and runs `npm run test:native`,

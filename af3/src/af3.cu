@@ -217,24 +217,8 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "%zu inputs and %zu --out paths: a batch names one output per input\n", inputs.size(), outs.size()); return 1;
   }
   if (!bundleDir.empty() != !family.empty()) { fprintf(stderr, "--bundle and --family go together\n"); return 1; }
-  // 🔴 A BUNDLE THAT NAMES ITS MODEL DECIDES ITS DIALECT, as the page's af3Dialect does: several families' bundles
-  // walk cleanly under another's conventions (af3, openbind0 and intellifold2 each walk the other two), and a fold
-  // through the wrong one returns a structure, not an error. af3-any-model's blobs carry no manifest: --family is
-  // all there is for them, and the binaries and the worker pass the family the blob belongs to.
-  if (!bundleDir.empty()) {
-    std::ifstream mf(bundleDir + "/manifest.json");
-    if (mf) {
-      std::string text((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
-      Json manifest = Json::parse(text);
-      const Json* model = manifest.get("model");
-      const Json* name = model ? model->get("name") : nullptr;
-      try {
-        if (!name || name->t != Json::STR) throw std::runtime_error(bundleDir + "/manifest.json does not name its model, so its dialect cannot be derived");
-        std::string bundleIs = lf::weights::dialectNamed(name->str).t->name, asked = lf::weights::dialectNamed(family).t->name;
-        if (bundleIs != asked) throw std::runtime_error(bundleDir + " is a " + bundleIs + " bundle, and --family names " + asked);
-      } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
-    }
-  }
+  // (af3-any-model's blobs carry no header naming their model: --family names the dialect, and the binaries and the
+  // worker pass the family the blob belongs to)
   if (!bundleDir.empty())                           // the weights read as published, through the family's weight walk
     M.loadBundle(bundleDir, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
       lf::weights::Shapes S; S.shape = shapes;
@@ -242,7 +226,7 @@ static int foldMain(int argc, char** argv) {
     });
   // (its matrices stay resident as int8 codes and expand a layer at a time: plm/esm2.cuh)
   const int esmSeg = (int)M.segs.size();
-  if (!esmBundle.empty()) M.loadBundle(esmBundle, "e", nullptr, "", "esm2/blocks/");   // (af3-any-model's lm/esm2.bin.zst)
+  if (!esmBundle.empty()) M.loadBundle(esmBundle, "e", nullptr, "esm2/blocks/");   // (af3-any-model's lm/esm2.bin.zst)
   const bool haveWeights = !bundleDir.empty();
   bool seedGiven = false;
   for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--seed=", 7)) seedGiven = true;

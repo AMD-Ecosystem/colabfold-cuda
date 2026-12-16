@@ -107,14 +107,14 @@ static int run(int argc, char** argv) {
                                "), not --layer=" + layerArg);
   }
   FAST = !exact;
-  if (esm2Model) M.loadBundle(bundle, "e", nullptr, "", "esm2/blocks/");
-  else M.loadBundle(bundle, "c", nullptr, "", findBlob(bundle).empty() ? "blocks/" : "esmc/blocks/");
+  if (esm2Model) M.loadBundle(bundle, "e", nullptr, "esm2/blocks/");
+  else M.loadBundle(bundle, "c", nullptr, "esmc/blocks/");
   if (esm2Model) {
     auto t = esm2::tower();
     if (t.C != width || t.layers != 36 || t.ffn != 10240) throw std::runtime_error("expected Chai-1's ESM2 3B bundle");
   } else if (!M.has(towerKey("final_norm/scale")) || lenW(towerKey("final_norm/scale")) != (size_t)width ||
              !M.has(towerKey("blocks/" + std::to_string(layers - 1) + "/attn_norm/scale")))
-    throw std::runtime_error("ESM-C weight bundle and model disagree");
+    throw std::runtime_error("ESM-C weights and model disagree");
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
   void* workspace; CK(cudaMalloc(&workspace, 64 << 20)); CB(cublasSetWorkspace(H, workspace, 64 << 20));
@@ -122,12 +122,7 @@ static int run(int argc, char** argv) {
   int ffn = 0;
   if (!esm2Model) {
     CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
-    if (FAST && M.has("c/blocks/0/qkv/weights")) {
-      Wh("c/blocks/0/qkv/weights");
-      compactWeights(M.at("c/blocks/0/qkv/weights").seg, towerHalf);
-    }
-    bool transposed = M.has("c/blocks/0/fc2/weightsT");
-    ffn = transposed ? (int)dimOf("c/blocks/0/fc2/weightsT", 1) : (int)dimOf(towerKey("blocks/0/fc2/weights"), 0);
+    ffn = (int)dimOf(towerKey("blocks/0/fc2/weights"), 0);
   }
   // every record's rows streamed into one array, its shape known from the lengths before the first is computed
   std::vector<int64_t> offsets{0};

@@ -2,7 +2,7 @@
 // checkpoints, as the reference runs them), from af2/export_input.mjs's features and
 // dev/tools/af2/export_weights.py's weights.
 //
-//   af2 <input dir> --bundle=<page bundle dir> [--delta=<dir>] [--out=fold.pdb] [--recycles=N]
+//   af2 <input dir> --bundle=<dir> [--out=fold.pdb] [--recycles=N]   (af3-any-model's alphafold2/<model>*.bin.zst)
 //   af2 <input dir> --weights=<dir> [--oracle=<dir>] ...      (export_weights.py's: DeepMind's float32)
 //
 // With --oracle (af2/oracle.py's dump of the reference on this same input), pass 0 is checked
@@ -56,7 +56,7 @@ inline FILE* processErr() { return stderr; }
 #include "structure.cuh"
 #include "../../cpp/structure.h"
 #include "../../af3/src/profile.cuh"
-#include "../../cpp/featurise/af2_weights.h"   // the weight walk: the page's bundle read as published, no map
+#include "../../cpp/featurise/af2_weights.h"   // the weight walk: af3-any-model's checkpoint read as published
 // a chain's PDB letter, the page's (shared/af3/structure/pdb.js): upper case, lower case, then digits - it was 'A' + at
 // most 25, so a 27th chain on wrote as Z beside the 26th and every reader merged them (45 copies of 6MRR: 26 chains)
 inline char pdbChain(int k) {
@@ -903,8 +903,8 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 static LF_TLS bool DETACH = false;
 static LF_TLS bool IN_MULTI = false;     // a thread of --multi: serving ends by returning, not by ending the process
 static int foldMain(int argc, char** argv) {
-  if (argc < 2) { fprintf(stderr, "usage: af2 <input dir> (--bundle=<dir> [--delta=<dir>] | --weights=<dir>) [--oracle=<dir>] [--out=fold.pdb] [--recycles=N]\n"); return 1; }
-  std::string weights, bundleDir, deltaDir, oracle, out = "fold.pdb", warmShape, serveDir; int recycles = -1; bool profile = false, waitInput = false, waitForever = false;
+  if (argc < 2) { fprintf(stderr, "usage: af2 <input dir> (--bundle=<dir> | --weights=<dir>) [--oracle=<dir>] [--out=fold.pdb] [--recycles=N]\n"); return 1; }
+  std::string weights, bundleDir, oracle, out = "fold.pdb", warmShape, serveDir; int recycles = -1; bool profile = false, waitInput = false, waitForever = false;
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
     for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
@@ -912,8 +912,7 @@ static int foldMain(int argc, char** argv) {
     FAST = !ex; }
   for (int i = 2; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
-    else if (!strncmp(argv[i], "--bundle=", 9)) bundleDir = argv[i] + 9;      // the page's published bundle, as it is,
-    else if (!strncmp(argv[i], "--delta=", 8)) deltaDir = argv[i] + 8;        // models 2-5: their delta on model 1
+    else if (!strncmp(argv[i], "--bundle=", 9)) bundleDir = argv[i] + 9;      // af3-any-model's checkpoint, as published
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
     else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
     else if (!strcmp(argv[i], "--embeddings-only")) saveEmbeddings = embeddingsOnly = true;
@@ -932,7 +931,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;   // stay up, folding each job dropped there
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
-  if (weights.empty() == bundleDir.empty()) { fprintf(stderr, "--bundle=<dir> [--delta=<dir>], or --weights=<dir>\n"); return 1; }
+  if (weights.empty() == bundleDir.empty()) { fprintf(stderr, "--bundle=<dir>, or --weights=<dir>\n"); return 1; }
   if (saveEmbeddings && ((embeddingsOnly && RELAX) || TOLERANCE > 0 || !serveDir.empty() || !FRAMES_DIR.empty() || !oracle.empty() || out == "/dev/null")) {
     fprintf(stderr, "embedding export requires one local job with fixed passes and an output prefix\n");
     return 1;
@@ -940,25 +939,11 @@ static int foldMain(int argc, char** argv) {
   if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
   auto t0 = std::chrono::steady_clock::now();
   if (!weights.empty()) M.load(weights);
-  else if (!findBlob(bundleDir).empty()) {        // af3-any-model's alphafold2/<model>.bin.zst: DeepMind's checkpoint as published
-    if (!deltaDir.empty()) { fprintf(stderr, "--delta is for a page bundle; a checkpoint is a whole model\n"); return 1; }
+  else                    // af3-any-model's alphafold2/<model>.bin.zst: DeepMind's checkpoint as published
     M.loadBundle(bundleDir, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
       lf::weights::Shapes S; S.shape = shapes;
       return lf::weights::af2BlobWeightLines(S);
     });
-  } else                  // the page's bundle read as published, through the weight walk (cpp/featurise/af2_weights.h)
-    M.loadBundle(bundleDir, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
-      lf::Json manifest = lf::parseJson(lf::weights::readText(bundleDir + "/manifest.json"));
-      std::string deltaModel;
-      if (!deltaDir.empty()) {
-        const lf::Json dm = lf::parseJson(lf::weights::readText(deltaDir + "/manifest.json"));
-        const lf::Json* h = dm.get("delta");
-        const lf::Json* name = h ? h->get("model") : nullptr;
-        deltaModel = name && name->isString() ? name->s : "";
-      }
-      lf::weights::Shapes S; S.shape = shapes;
-      return lf::weights::af2WeightLines(manifest, S, deltaModel);
-    }, deltaDir);
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   // short of room (shortPair) as AF3 decides it from Ampere on: when 18x the f32 pair does not fit the room this process
   // had at its first ask, where a 64th of the card sent a fold to the f32 pair and its blocked forms from ~1,700 residues

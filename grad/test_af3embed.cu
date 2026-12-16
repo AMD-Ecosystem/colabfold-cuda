@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
   const bool chai = M.flag("trunk.dialect.chaiTokenEmbedding");
   if (chai) {     // its target_feat reads ESM2 3B's embeddings (af3.cu's --esm-bundle)
     const int seg = (int)M.segs.size();
-    M.loadBundle(esmBundle, "e", nullptr, "", "esm2/blocks/");
+    M.loadBundle(esmBundle, "e", nullptr, "esm2/blocks/");
     M.upload(seg);
   }
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));

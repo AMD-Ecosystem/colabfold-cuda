@@ -26,7 +26,7 @@ ligands, SMILES and modified residues included - writing the same files byte for
 Beside it every fold writes AlphaFold 3's `<stem>_confidences.json` (the expected PAE, `token_plddts`,
 the token layout) and `<stem>_summary_confidences.json` (pTM, ipTM, mean pLDDT), as af3 does -
 what the CUDA backend (python/localfold/worker.py) hands the page. The 300M checkpoint folds through the
-same binary (`--fold-bundle=model-ef2-fast-300m-int5 --esmc-bundle=model-esmc-300m-int3`; `./cf-ef2
+same binary (`--fold-bundle=<af3am-esmfold2_lm300m> --esmc-bundle=<af3am-esmc_300m>`; `./cf-ef2
 --out=x.pdb --model=ef2-fast-300m --job=<job.json>`).
 
 ## From the guide
@@ -69,7 +69,9 @@ The input options are af3's exporter's, resolved the same way:
 All nine of AlphaFold 3's loadable example jobs fold. On the covalent KRAS/sotorasib job, Cys12 SG to
 the ligand's C25 is 1.73 Å: bonded, through the declared bond.
 
-`./cf-ef2` (`bash build.sh ef2` builds it) reads the page's own published bundles as they are - the int5
+🔴 **Since 2026-12-16 `./cf-ef2` reads only af3-any-model's files** (`esmfold2/<name>.bin.zst` and `lm/esmc*.bin.zst`,
+int8 by default, through `ef2/src/walks.inc` and `small_walk.cuh`); the paragraph below is the record. `./cf-ef2` read
+the page's own published bundles as they are - the int5
 trunk and the int3 ESM-C, fetched once by `cpp/featurise/fetch-weights` from their Hugging Face remotes, 0.35 GB:
 their codes go to the device and are decoded there (af3's `Model::loadBundle`; bit-identical to
 decoding them on the host, and the load is 127 against 241 ms for the float32 file).

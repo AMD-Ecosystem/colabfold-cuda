@@ -8,9 +8,9 @@
 //   x    = x + swiglu(LN(x; ffn_norm) @ fc1) @ fc2
 //
 // esmcTower hands every hidden state to its caller - the embedding, each block's, and the last one after the final
-// LayerNorm - which is what ESMFold2's shim mixes (ef2/src/shim.cuh). Weights under "c/" (the ESM-C
-// bundle, or ESM-C 6B's resident int8 codes: an export's, or af3-any-model's lm/esmc.bin.zst under its own names,
-// towerKey); its float32 building blocks are ef2's ops.cuh.
+// LayerNorm - which is what ESMFold2's shim mixes (ef2/src/shim.cuh). Weights under "c/" (af3-any-model's
+// lm/esmc*.bin.zst under its own names, towerKey: int8 codes kept resident); its float32 building blocks are ef2's
+// ops.cuh.
 #pragma once
 #include "../ef2/src/ops.cuh"
 #include "../af3/src/flash.cuh"   // (the attention on --fast, one chain)
@@ -193,26 +193,9 @@ inline void softmaxSeq(float* S, const int* seq, int rows, int totalRows, float 
 
 struct Esmc { int rows, model, heads, ffn, layers, pair; float residualScale = 1.f; };
 
-// --fast: the tower's four matrices a block run on their f16 mirror, and their f32 copy is dropped from
-// the device (compactTowerWeights): 2.2 GB of the 2.9 GB of weights, never read again in f32
-inline bool towerHalf(const std::string& name) {
-  if (name.rfind("c/blocks/", 0)) return false;
-  for (const char* m : {"/qkv/weights", "/attn_out/weights", "/fc1/weights", "/fc2/weights"})
-    if (name.size() > strlen(m) && !name.compare(name.size() - strlen(m), strlen(m), m)) return true;
-  return false;
-}
-// a RESIDENT int8 matrix (ESM-C 6B, tools/export_esmc6b.py): [out, in] codes with a float16 scale a row, expanded
-// to float16 in scratch for one GEMM - the tower is 6.4 GB as codes and 12.7 GB as float16, which no T4 holds
-__global__ void expandRowsInt8K(const signed char* __restrict__ q, const __half* __restrict__ scale,
-                                __half* __restrict__ w, int block) {
-  int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
-  if (col < block) {
-    size_t idx = (size_t)row * block + col;
-    w[idx] = __float2half(__half2float(__ldg(scale + row)) * (float)__ldg(q + idx));
-  }
-}
-// ...and af3-any-model's (its lm/esmc.bin.zst as published): [in, out] codes with a float32 scale a column of `out`
-// (and a block of rows), expanded the same way into [in, out]
+// a RESIDENT int8 matrix, af3-any-model's (lm/esmc*.bin.zst as published): [in, out] codes with a float32 scale a column
+// of `out` (and a block of rows), expanded to float16 in scratch for one GEMM - ESM-C 6B is 6.4 GB as codes and 12.7 GB
+// as float16, which no T4 holds
 __global__ void expandColumnsInt8K(const signed char* __restrict__ q, const float* __restrict__ scale, __half* __restrict__ w,
                                    int out, int g) {
   int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
@@ -222,7 +205,7 @@ __global__ void expandColumnsInt8K(const signed char* __restrict__ q, const floa
   }
 }
 // a block matrix the device holds as int8 codes, an export's ([out, in], "<name>T") or the blob's ([in, out])
-inline bool towerResident(const std::string& w) { return M.isResident("c/" + w + "T") || M.isResident(towerKey(w)); }
+inline bool towerResident(const std::string& w) { return M.isResident(towerKey(w)); }
 // --fast on a card with FP8 tensor instructions (Ada, Hopper, Blackwell: cuBLASLt's e4m3 GEMMs, wgmma on Hopper): the
 // tower's four GEMMs a block in e4m3, f32 accumulation, as biohub's esm runs ESM-C (esmfold2/fp8.py): each weight held
 // e4m3 [out][in] (the TN layout an FP8 GEMM takes) with a scale an OUTPUT row (max|W| over the row / 448), made once on
@@ -258,20 +241,6 @@ __global__ void towerQuantTK(const half* __restrict__ w, const float* __restrict
     int o = o0 + y, i = i0 + threadIdx.x;
     if (o < out && i < in) w8[(size_t)o * in + i] = __nv_fp8_e4m3(tile[threadIdx.x][y] / sw[o]);
   }
-}
-// ...and from [out][in] (an export's resident "<name>T", expanded): a row a warp
-__global__ void towerRowAmaxK(const half* __restrict__ w, float* __restrict__ sw, int in, int out) {
-  int o = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-  if (o >= out) return;
-  float m = 0.f;
-  for (int i = lane; i < in; i += 32) m = fmaxf(m, fabsf(__half2float(w[(size_t)o * in + i])));
-  for (int k = 16; k; k >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, k));
-  if (!lane) sw[o] = m > 0.f ? m / 448.f : 1.f;
-}
-__global__ void towerQuantRowsK(const half* __restrict__ w, const float* __restrict__ sw, __nv_fp8_e4m3* __restrict__ w8,
-                                int in, size_t n) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) w8[t] = __nv_fp8_e4m3(__half2float(w[t]) / sw[t / in]);
 }
 // x8[r][:] = e4m3(x[r][:] / sx[r]), sx[r] = max|x[r][:]| / 448: a block a row
 __global__ void __launch_bounds__(256) towerQuantXK(const half* __restrict__ x, __nv_fp8_e4m3* __restrict__ x8,
@@ -332,14 +301,7 @@ inline TowerW8 towerW8(const std::string& w, int in, int out) {
   __nv_fp8_e4m3* w8; float* sw;
   CK(devMalloc(&w8, (size_t)in * out)); TOWER_W8_MEM.push_back(w8);
   CK(devMalloc(&sw, (size_t)out * sizeof(float))); TOWER_W8_MEM.push_back(sw);
-  if (M.isResident("c/" + w + "T")) {                  // [out, in] codes, a scale a row
-    ResidentInt8 r = M.residentInt8("c/" + w + "T");
-    if (r.scales32 || r.elements != (size_t)in * out || r.block != in) { fprintf(stderr, "c/%sT is not [%d, %d] a row a scale\n", w.c_str(), out, in); lfExit(1); }
-    __half* w16 = scratch<__half>("tower.w16", r.elements);
-    expandRowsInt8K<<<dim3((unsigned)((in + 255) / 256), (unsigned)out), 256, 0, STREAM>>>(r.codes, r.scales, w16, in);
-    towerRowAmaxK<<<(unsigned)((out + 7) / 8), 256, 0, STREAM>>>(w16, sw, in, out);
-    towerQuantRowsK<<<blocks((size_t)in * out), 256, 0, STREAM>>>(w16, sw, w8, in, (size_t)in * out);
-  } else {
+  {
     const half* w16;
     if (const std::string k = towerKey(w); M.isResident(k)) {   // [in, out] codes, a float32 scale a column
       ResidentInt8 r = M.residentInt8(k);
@@ -413,16 +375,6 @@ inline void towerGemmFp8(const half* xh, const std::string& w, float* Y, size_t 
 inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t rows, int in, int out, float beta = 0.f,
                          float alpha = 1.f) {
   if (TOWER_FP8 == 1) { towerGemmFp8(xh, w, Y, rows, in, out, beta, alpha); return; }
-  if (M.isResident("c/" + w + "T")) {
-    ResidentInt8 r = M.residentInt8("c/" + w + "T");
-    if (r.scales32) { fprintf(stderr, "c/%sT: the resident ESM-C tower reads int8 codes, a scale a row\n", w.c_str()); exit(1); }
-    if (r.elements != (size_t)in * out || r.block != in) { fprintf(stderr, "c/%sT is not [%d, %d] a row a scale\n", w.c_str(), out, in); exit(1); }
-    __half* w16 = scratch<__half>("tower.w16", r.elements);
-    expandRowsInt8K<<<dim3((unsigned)((in + 255) / 256), (unsigned)out), 256, 0, STREAM>>>(r.codes, r.scales, w16, in);
-    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, out, (int)rows, in, &alpha, w16, CUDA_R_16F, in, xh, CUDA_R_16F, in, &beta,
-                    Y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    return;
-  }
   if (const std::string k = towerKey(w); M.isResident(k)) {
     ResidentInt8 r = M.residentInt8(k);
     if (!r.scales32 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {

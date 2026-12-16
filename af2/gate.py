@@ -231,8 +231,7 @@ def served_arm():
     problems = []
     for model, cases in by_model.items():
         dirs = weights(model)
-        server = [os.path.join(REPO, "cf-af2"), "-", f"--bundle={dirs[0]}", "--fast",
-                  *([f"--delta={dirs[1]}"] if len(dirs) > 1 else []), "--warm=64,8,8,0"]
+        server = [os.path.join(REPO, "cf-af2"), "-", f"--bundle={dirs[0]}", "--fast", "--warm=64,8,8,0"]
         jobs = []
         for name, inputs in cases:
             featurise, fold = split(inputs)

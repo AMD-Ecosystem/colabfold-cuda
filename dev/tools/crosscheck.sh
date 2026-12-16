@@ -5,8 +5,8 @@
 #
 # Each input is featurised here by the native featurisers (cpp/featurise, deterministic and byte for byte the
 # page's), each port built for this GPU (build.sh), and every fold's log line and PDB kept in <out>: compare two machines' <out> dirs with
-# af3/score.py (CA RMSD between the two PDBs of a case) and the pLDDT/pTM lines. Every port reads
-# the page's published bundles as they are; a port whose bundle is not on disk is skipped.
+# af3/score.py (CA RMSD between the two PDBs of a case) and the pLDDT/pTM lines. Every port reads af3-any-model's
+# files as fetch-weights places them (fetched the first time).
 set -uo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"; N="$repo"; F="$N/cpp/featurise"
 bash "$N/build.sh" featurise || exit 1
@@ -31,11 +31,13 @@ for l in open(sys.argv[1]):
 print(s)
 EOF
 }
+wdir() { "$F/fetch-weights" "$1" | sed -n "s|^$1: \(/.*\)|\1|p"; }    # (a model's directories, one a line)
 FX="$repo/fixtures"; S5=$(seqof "$FX/5caj-crystal.pdb" A); SA=$(seqof "$FX/1brs-crystal.pdb" A); SD=$(seqof "$FX/1brs-crystal.pdb" D)
 in="$out/inputs"; mkdir -p "$in"
 
-EF=(--fold-bundle="$repo/model-esmfold2-int5" --esmc-bundle="$repo/model-esmc-600m-int3")    # (the bundles as they are)
-if [ -f "$repo/model-esmfold2-int5/manifest.json" ]; then
+mapfile -t ED < <(wdir ef2-fast-600m)
+EF=(--fold-bundle="${ED[0]}" --esmc-bundle="${ED[1]}")
+if [ ${#ED[@]} -eq 2 ]; then
   build ef2
   ex() { local d="$in/ef2-$1"; shift; [ -f "$d/model.idx" ] || "$F/ef2-featurise" "$d" "$@" > /dev/null; }
   ex 6mrr --sequence=$S6; ex 5caj --sequence=$S5; ex 1brs --sequence=$SA:$SD
@@ -43,8 +45,9 @@ if [ -f "$repo/model-esmfold2-int5/manifest.json" ]; then
   for c in 6mrr 5caj 1brs gol-sep dna; do run ef2-$c "$N/cf-ef2" "$in/ef2-$c" "${EF[@]}" --fast --warm=96,800 --out="$out/ef2-$c.pdb"; done
   run ef2-6mrr-f32 "$N/cf-ef2" "$in/ef2-6mrr" "${EF[@]}" --out="$out/ef2-6mrr-f32.pdb"
 fi
-AW=(--bundle="$repo/model-af3-int5" --family=af3)    # (the bundle as it is, through its weight walk)
-if [ -f "$repo/model-af3-int5/manifest.json" ]; then
+AD=$(wdir af3)                                       # (DeepMind's terms: fetched only once accepted)
+AW=(--bundle="$AD" --family=af3)
+if [ -n "$AD" ]; then
   build af3
   ex3() { local d="$in/af3-$1"; shift; [ -f "$d/model.idx" ] || "$F/af3-featurise" "$d" --no-weights --family=af3 "$@" > /dev/null; }
   ex3 6mrr --sequence=$S6; ex3 5caj-tmpl --sequence=$S5 --template="$FX/5caj-crystal.pdb:A"
@@ -52,17 +55,18 @@ if [ -f "$repo/model-af3-int5/manifest.json" ]; then
   for c in 6mrr 5caj-tmpl 1brs-tmpl gol; do run af3-$c "$N/cf-af3" "$in/af3-$c" "${AW[@]}" --fold --fast --out="$out/af3-$c.pdb"; done
   run af3-6mrr-f32 "$N/cf-af3" "$in/af3-6mrr" "${AW[@]}" --fold --steps=20 --out="$out/af3-6mrr-f32.pdb"
 fi
-M1=(--bundle="$repo/model")
-MM=(--bundle="$repo/model-multimer")
-if [ -f "$repo/model/manifest.json" ]; then
+D1=$(wdir model_1_ptm); DM=$(wdir model_1_multimer_v3)
+M1=(--bundle="$D1")
+MM=(--bundle="$DM")
+if [ -n "$D1" ]; then
   build af2
   ex2() { local d="$in/af2-$1" b="$2"; shift 2; [ -f "$d/model.idx" ] || "$F/af2-featurise" "$d" --bundle="$b" "$@" > /dev/null; }
-  ex2 6mrr "$repo/model" --sequence=$S6; ex2 5caj-tmpl "$repo/model" --sequence=$S5 --template="$FX/5caj-crystal.pdb:A"
+  ex2 6mrr "$D1" --sequence=$S6; ex2 5caj-tmpl "$D1" --sequence=$S5 --template="$FX/5caj-crystal.pdb:A"
   run af2-6mrr "$N/cf-af2" "$in/af2-6mrr" "${M1[@]}" --fast --out="$out/af2-6mrr.pdb"
   run af2-5caj-tmpl "$N/cf-af2" "$in/af2-5caj-tmpl" "${M1[@]}" --fast --recycles=0 --out="$out/af2-5caj-tmpl.pdb"
   run af2-6mrr-f32 "$N/cf-af2" "$in/af2-6mrr" "${M1[@]}" --out="$out/af2-6mrr-f32.pdb"
-  if [ -f "$repo/model-multimer/manifest.json" ]; then
-    ex2 1brs-tmpl "$repo/model-multimer" --sequence=$SA:$SD --template="$FX/1brs-crystal.pdb:A+D"
+  if [ -n "$DM" ]; then
+    ex2 1brs-tmpl "$DM" --sequence=$SA:$SD --template="$FX/1brs-crystal.pdb:A+D"
     run af2-1brs-tmpl "$N/cf-af2" "$in/af2-1brs-tmpl" "${MM[@]}" --fast --out="$out/af2-1brs-tmpl.pdb"
   fi
 fi
