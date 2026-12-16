@@ -55,7 +55,7 @@ Advanced options:
 
 | flag | |
 |---|---|
-| `--exact` | every activation float32, ~4x slower. The default is the fast path: f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 (`--fast` is accepted and is the default) |
+| `--exact` | every activation float32, ~4x slower. The default is the fast path: f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 |
 | `--no-fp8` | on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them |
 | `--mem` | device memory in use at each phase, and the largest scratch buffers |
 | `--stages` | each stage's time |

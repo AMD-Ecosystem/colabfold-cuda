@@ -520,7 +520,7 @@ static bool optsValid(Opts& o) {
 static int foldMain(int argc, char** argv) {
   if (argc < 2 || !strncmp(argv[1], "--", 2)) {
     fprintf(stderr, "usage: cf-bioemu2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--samples=5]"
-                    " [--steps=200] [--seed=N] [--step-scale=S] [--fast] [--serve=<dir>]\n");
+                    " [--steps=200] [--seed=N] [--step-scale=S] [--exact] [--serve=<dir>]\n");
     return 1;
   }
   Opts o; o.dir = argv[1];

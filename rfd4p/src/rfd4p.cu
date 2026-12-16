@@ -898,7 +898,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
 int foldMain(int argc, char** argv) {
   Opts o;
   o.dir = argv[1];
-  // the fast path is the default; --exact is the float32 path the stage oracles hold to 1e-5 (--fast is still accepted)
+  // the fast path is the default; --exact is the float32 path the stage oracles hold to 1e-5 (--fast, which names the default, is still accepted)
   { bool ex = false, fa = false;
     for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
     if (ex && fa) { fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1; }

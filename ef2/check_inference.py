@@ -69,7 +69,7 @@ def arrays(work, gpus):
 
 def resident(work, model="ef2-fast-600m", inputs=(INPUT,), controls=()):
     trunk, tower = weights(model)
-    server = [BIN, "-", f"--weights={trunk}", f"--esmc-weights={tower}", "--fast", "--warm=96,800"]
+    server = [BIN, "-", f"--weights={trunk}", f"--esmc-weights={tower}", "--warm=96,800"]
     features, _ = split(inputs)
     feat = [str(ROOT / "cpp/featurise/ef2-featurise"), "{dir}", f"--weights={trunk}", *features]
     cases = []

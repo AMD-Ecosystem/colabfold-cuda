@@ -178,7 +178,7 @@ rest of upstream's batch invariants.
 
 | flag | |
 |---|---|
-| `--exact` | float32 throughout; the default is TF32 and f16 on the tensor cores (`--fast` is accepted and is the default) |
+| `--exact` | float32 throughout; the default is TF32 and f16 on the tensor cores |
 | `--no-fp8` | on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them |
 | `--mem` | print the device memory in use at each phase, and the largest scratch buffers |
 

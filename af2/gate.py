@@ -1,6 +1,6 @@
 """The native AlphaFold 2's regression gate, three arms:
 
-  folds    - real targets through ./cf-af2 (--fast), scored against the deposited structure
+  folds    - real targets through ./cf-af2 (the default path), scored against the deposited structure
              (af3/score.py: CA RMSD after superposition, the chain check). Each case's
              signature (CA RMSD, mean pLDDT, pTM) is held to gate-baseline.json.
   oracles  - every af2/data-*/ that carries an oracle/ (oracle.py: af3-any-model's JAX AF2 on
@@ -150,7 +150,7 @@ def oracle_cases():
 
 def run_oracle(data, passes, weights, fast):
     cmd = [os.path.join(REPO, "cf-af2"), data, f"--weights={weights}", f"--oracle={data}/oracle",
-           f"--recycles={passes - 1}", f"--out={TMP}/oracle.pdb"] + (["--fast"] if fast else ["--exact"])
+           f"--recycles={passes - 1}", f"--out={TMP}/oracle.pdb"] + ([] if fast else ["--exact"])
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
     worst = [float(v) for v in re.findall(r"atom37 positions\s+relRMS ([\d.e+-]+)", text)]
@@ -219,7 +219,7 @@ def main():
 
 
 def served_arm():
-    """The fold cases again on one resident server a model, as python/localfold/worker.py runs it (--fast, the
+    """The fold cases again on one resident server a model, as python/localfold/worker.py runs it (the default path, the
     --warm=64,8,8,0 warm-up), each held to its own cold fold above (served.py). This is the arm that sees a
     warm-up then a template fold (1a3b313b: pTM 0.0000)."""
     sys.path.insert(0, os.path.dirname(HERE))
@@ -231,7 +231,7 @@ def served_arm():
     problems = []
     for model, cases in by_model.items():
         dirs = weights(model)
-        server = [os.path.join(REPO, "cf-af2"), "-", f"--weights={dirs[0]}", "--fast", "--warm=64,8,8,0"]
+        server = [os.path.join(REPO, "cf-af2"), "-", f"--weights={dirs[0]}", "--warm=64,8,8,0"]
         jobs = []
         for name, inputs in cases:
             featurise, fold = split(inputs)

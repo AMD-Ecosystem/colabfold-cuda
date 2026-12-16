@@ -92,9 +92,9 @@ struct EsmcReplay {
 
 static const char* USAGE =
   "cf-plm --model=esm2-3b|esmc-300m|esmc-600m|esmc-6b (--sequence=SEQ | --fasta=FILE) [--out=PREFIX]\n"
-  "       [--layer=K] [--weights=DIR | --weights-dir=DIR] [--fast | --exact] [--no-fp8]\n"
+  "       [--layer=K] [--weights=DIR | --weights-dir=DIR] [--exact] [--no-fp8]\n"
   "cf-plm --model=esm3-small (--sequence=SEQ | --input=FILE.json) [--out=PREFIX]\n"
-  "       [--weights=DIR | --weights-dir=DIR] [--fast | --exact]\n"
+  "       [--weights=DIR | --weights-dir=DIR] [--exact]\n"
   "  --layer     the state after K blocks: 0 the embedding, the last (30, 36 or 80; the default) after the final\n"
   "              LayerNorm, a negative K counted back from it (-1 the last); no block past it is run\n"
   "  --sequence  one protein chain: PREFIX_embeddings.npy, one float32 row per residue\n"

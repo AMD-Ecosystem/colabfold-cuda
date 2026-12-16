@@ -139,7 +139,7 @@ def design(bundle, job, out, *flags, metrics=None):
         if os.path.isfile(f):
             os.remove(f)
     cmd = [BINARY, f"--job={job}", f"--weights={bundle}", f"--work-dir={os.path.splitext(out)[0]}-work",
-           f"--out={out}", "--seed=0", "--fast", *flags] + ([f"--metrics={metrics}"] if metrics else [])
+           f"--out={out}", "--seed=0", *flags] + ([f"--metrics={metrics}"] if metrics else [])
     p = subprocess.run(cmd, capture_output=True, text=True)
     return p.stdout + p.stderr, p.returncode
 

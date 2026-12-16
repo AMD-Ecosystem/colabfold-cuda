@@ -920,7 +920,7 @@ static LF_TLS bool IN_MULTI = false;     // a thread of --multi: serving ends by
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: af2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--recycles=N]\n"); return 1; }
   std::string weights, bundleDir, oracle, out = "fold.pdb", warmShape, serveDir; int recycles = -1; bool profile = false, waitInput = false, waitForever = false;
-  // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
+  // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast, which names the default, is still accepted)
   { bool ex = false, fa = false;
     for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
     if (ex && fa) { fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1; }

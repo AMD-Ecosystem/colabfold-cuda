@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Timing of one FP8 switch, on against off, interleaved (on off on off) at each length: an unconditioned monomer,
-# 60 steps, --fast, two designs a run (the second is the warm one; the last "sampling" line is reported).
+# 60 steps, the default path, two designs a run (the second is the warm one; the last "sampling" line is reported).
 #   bash dev/tools/rfd4p/ab.sh [--weights=<bundle>] [the off arm's flag, default --no-fp8] [lengths, default "128 256 512"]
 # --weights=<bundle> names the bundle (default ~/.cache/localfold/af3am-rfd4p). See dev/rfd4p-fp8-handoff.md.
 set -u
@@ -18,7 +18,7 @@ for L in $lens; do
   echo "{\"contig\":\"a1:$L-${L}P\",\"nsteps\":60,\"recycleSchedule\":\"medium\"}" > "$tmp/job-$L.json"
   for arm in on off on off; do
     off=(); [ $arm = off ] && off=("$sw")
-    ./cf-rfd4p --job="$tmp/job-$L.json" --weights="$int8" --out="$tmp/ab-$L-$arm.pdb" --fast --designs=2 ${off[@]+"${off[@]}"} > "$tmp/ab.log" 2>&1
+    ./cf-rfd4p --job="$tmp/job-$L.json" --weights="$int8" --out="$tmp/ab-$L-$arm.pdb" --designs=2 ${off[@]+"${off[@]}"} > "$tmp/ab.log" 2>&1
     echo "L=$L $sw $arm rc=$? $(grep -oE "sampling [0-9.]+ s" "$tmp/ab.log" | tail -1)"
   done
 done

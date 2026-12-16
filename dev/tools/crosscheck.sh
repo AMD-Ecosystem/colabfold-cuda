@@ -42,7 +42,7 @@ if [ ${#ED[@]} -eq 2 ]; then
   ex() { local d="$in/ef2-$1"; shift; [ -f "$d/model.idx" ] || "$F/ef2-featurise" "$d" "$@" > /dev/null; }
   ex 6mrr --sequence=$S6; ex 5caj --sequence=$S5; ex 1brs --sequence=$SA:$SD
   ex gol-sep --sequence=$S6 --ligands=GOL --modify=SEP@3; ex dna --sequence=GCGATCGATCGC:GCGATCGATCGC --kinds=dna,dna
-  for c in 6mrr 5caj 1brs gol-sep dna; do run ef2-$c "$N/cf-ef2" "$in/ef2-$c" "${EF[@]}" --fast --warm=96,800 --out="$out/ef2-$c.pdb"; done
+  for c in 6mrr 5caj 1brs gol-sep dna; do run ef2-$c "$N/cf-ef2" "$in/ef2-$c" "${EF[@]}" --warm=96,800 --out="$out/ef2-$c.pdb"; done
   run ef2-6mrr-f32 "$N/cf-ef2" "$in/ef2-6mrr" "${EF[@]}" --out="$out/ef2-6mrr-f32.pdb"
 fi
 AD=$(wdir af3)                                       # (DeepMind's terms: fetched only once accepted)
@@ -52,7 +52,7 @@ if [ -n "$AD" ]; then
   ex3() { local d="$in/af3-$1"; shift; [ -f "$d/model.idx" ] || "$F/af3-featurise" "$d" --no-weights --family=af3 "$@" > /dev/null; }
   ex3 6mrr --sequence=$S6; ex3 5caj-tmpl --sequence=$S5 --template="$FX/5caj-crystal.pdb:A"
   ex3 1brs-tmpl --sequence=$SA:$SD --template="$FX/1brs-crystal.pdb:A@0+$FX/1brs-crystal.pdb:D@1"; ex3 gol --sequence=$S6 --ligands=GOL
-  for c in 6mrr 5caj-tmpl 1brs-tmpl gol; do run af3-$c "$N/cf-af3" "$in/af3-$c" "${AW[@]}" --fold --fast --out="$out/af3-$c.pdb"; done
+  for c in 6mrr 5caj-tmpl 1brs-tmpl gol; do run af3-$c "$N/cf-af3" "$in/af3-$c" "${AW[@]}" --fold --out="$out/af3-$c.pdb"; done
   run af3-6mrr-f32 "$N/cf-af3" "$in/af3-6mrr" "${AW[@]}" --fold --steps=20 --out="$out/af3-6mrr-f32.pdb"
 fi
 D1=$(wdir model_1_ptm); DM=$(wdir model_1_multimer_v3)
@@ -62,12 +62,12 @@ if [ -n "$D1" ]; then
   build af2
   ex2() { local d="$in/af2-$1" b="$2"; shift 2; [ -f "$d/model.idx" ] || "$F/af2-featurise" "$d" --weights="$b" "$@" > /dev/null; }
   ex2 6mrr "$D1" --sequence=$S6; ex2 5caj-tmpl "$D1" --sequence=$S5 --template="$FX/5caj-crystal.pdb:A"
-  run af2-6mrr "$N/cf-af2" "$in/af2-6mrr" "${M1[@]}" --fast --out="$out/af2-6mrr.pdb"
-  run af2-5caj-tmpl "$N/cf-af2" "$in/af2-5caj-tmpl" "${M1[@]}" --fast --recycles=0 --out="$out/af2-5caj-tmpl.pdb"
+  run af2-6mrr "$N/cf-af2" "$in/af2-6mrr" "${M1[@]}" --out="$out/af2-6mrr.pdb"
+  run af2-5caj-tmpl "$N/cf-af2" "$in/af2-5caj-tmpl" "${M1[@]}" --recycles=0 --out="$out/af2-5caj-tmpl.pdb"
   run af2-6mrr-f32 "$N/cf-af2" "$in/af2-6mrr" "${M1[@]}" --out="$out/af2-6mrr-f32.pdb"
   if [ -n "$DM" ]; then
     ex2 1brs-tmpl "$DM" --sequence=$SA:$SD --template="$FX/1brs-crystal.pdb:A+D"
-    run af2-1brs-tmpl "$N/cf-af2" "$in/af2-1brs-tmpl" "${MM[@]}" --fast --out="$out/af2-1brs-tmpl.pdb"
+    run af2-1brs-tmpl "$N/cf-af2" "$in/af2-1brs-tmpl" "${MM[@]}" --out="$out/af2-1brs-tmpl.pdb"
   fi
 fi
 echo done > "$out/DONE"

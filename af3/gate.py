@@ -177,7 +177,7 @@ def served_seeds():
 
 
 def served_arm():
-    """The cases again on one resident server a model, as python/localfold/worker.py runs it (--fold --fast), each
+    """The cases again on one resident server a model, as python/localfold/worker.py runs it (--fold), each
     held to its own cold fold above (served.py) - a model's server folds everything of that model in the gate's
     order, then its first case again."""
     sys.path.insert(0, os.path.dirname(HERE))
@@ -189,7 +189,7 @@ def served_arm():
     for model, group in by_model.items():
         dirs = weights(model)
         server = [os.path.join(REPO, "cf-af3"), "-", f"--weights={dirs[0]}", f"--family={model}",
-                  *([f"--esm-weights={dirs[1]}"] if len(dirs) > 1 else []), "--fold", "--fast"]
+                  *([f"--esm-weights={dirs[1]}"] if len(dirs) > 1 else []), "--fold"]
         jobs = []
         for name, _, inputs, fold, *_ in group:
             featurise, more = split(inputs)

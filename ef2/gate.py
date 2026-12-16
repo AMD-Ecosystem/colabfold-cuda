@@ -1,6 +1,6 @@
 """The native ESMFold2's regression gate, three arms:
 
-  folds    - real targets through ./cf-ef2 (--fast), scored against the deposited structure
+  folds    - real targets through ./cf-ef2 (the default path), scored against the deposited structure
              (af3/score.py: CA RMSD after superposition, the chain check). Each case's
              signature (CA RMSD, mean pLDDT, pTM) is held to gate-baseline.json.
   oracles  - every ef2/data-*/ that carries an oracle-f32att/ (oracle.py --float32-attention:
@@ -136,7 +136,7 @@ def oracle_cases():
 
 def run_oracle(data, fast):
     cmd = [os.path.join(REPO, "cf-ef2"), data, f"--weights={os.path.join(HERE, 'weights')}",
-           f"--oracle={data}/oracle-f32att", f"--out={TMP}/oracle.pdb"] + (["--fast"] if fast else ["--exact"])
+           f"--oracle={data}/oracle-f32att", f"--out={TMP}/oracle.pdb"] + ([] if fast else ["--exact"])
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
     got = {}
@@ -150,13 +150,13 @@ def run_oracle(data, fast):
 
 
 def served_arm():
-    """The fold cases again on one resident ef2-fast-600m server, as python/localfold/worker.py runs it (--fast, the
+    """The fold cases again on one resident ef2-fast-600m server, as python/localfold/worker.py runs it (the default path, the
     --warm=96,800 warm-up), each held to its own cold fold above (served.py). Not the two-rank case: the worker
     serves one GPU."""
     sys.path.insert(0, os.path.dirname(HERE))
     from served import served, split, weights
     trunk, tower = weights("ef2-fast-600m")
-    server = [os.path.join(REPO, "cf-ef2"), "-", f"--weights={trunk}", f"--esmc-weights={tower}", "--fast",
+    server = [os.path.join(REPO, "cf-ef2"), "-", f"--weights={trunk}", f"--esmc-weights={tower}",
               "--warm=96,800"]
     jobs = []
     for case in fold_cases():

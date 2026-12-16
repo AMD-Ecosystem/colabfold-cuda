@@ -25,7 +25,7 @@ def main():
         subprocess.run([root / "cpp/featurise/af3-featurise", "features", "--no-weights", family, source],
                        cwd=work, check=True)
         base = [root / "cf-af3", "features", f"--weights={args.bundle.resolve()}",
-                family, "--exact" if args.exact else "--fast", "--no-fp8", "--recycles=1", "--steps=2", "--seed=1"]
+                family, *(["--exact"] if args.exact else []), "--no-fp8", "--recycles=1", "--steps=2", "--seed=1"]
         for name, flag in [("full", "--save-embeddings"), ("only", "--embeddings-only")]:
             run = subprocess.run([*base, flag, f"--out={name}.pdb"], cwd=work, stdout=subprocess.PIPE, check=True)
             if name == "only":

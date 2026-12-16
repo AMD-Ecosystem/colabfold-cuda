@@ -62,7 +62,7 @@ for arm, extra in (("off", [ARMFLAG]), ("on", [])):
         base = os.path.join(OUT, f"{arm}-{L}.pdb")
         t = time.time()
         p = subprocess.run([os.path.join(REPO, "cf-rfd4p"), f"--job={job}", "--weights=" + INT8,
-                            f"--out={base}", "--fast", f"--designs={N}"] + SEED + extra, cwd=REPO, capture_output=True, text=True)
+                            f"--out={base}", f"--designs={N}"] + SEED + extra, cwd=REPO, capture_output=True, text=True)
         if p.returncode: sys.exit(p.stdout[-800:] + p.stderr[-800:])
         files = [base] + [base[:-4] + f"_{k}.pdb" for k in range(2, N + 1)]
         print(f"{arm} L={L}: {N} designs in {time.time() - t:.0f} s", flush=True)
@@ -76,7 +76,7 @@ for i, (_, _, f) in enumerate(designs):
                         f"--sequence={seq}"], cwd=REPO, capture_output=True, text=True)
     if p.returncode: sys.exit(p.stderr[-500:])
 log = open(os.path.join(root, "server.log"), "w")
-proc = subprocess.Popen([os.path.join(REPO, "cf-ef2"), "-", f"--weights={TRUNK}", f"--esmc-weights={TOWER}", "--fast",
+proc = subprocess.Popen([os.path.join(REPO, "cf-ef2"), "-", f"--weights={TRUNK}", f"--esmc-weights={TOWER}",
                          "--warm=96,800", "--passes=21", f"--serve={jobs}"], cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
 while "serving" not in open(log.name).read():
     if proc.poll() is not None: sys.exit(open(log.name).read()[-800:])
