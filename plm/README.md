@@ -23,20 +23,34 @@ on af3's kernels. A language model is a part a model plugs in, not a family.
 
 ## Standalone residue states
 
-Build with `bash build.sh plm` and pass one protein chain in uppercase (standard residues or X).
+Build with `bash build.sh plm`. Chains are protein, uppercase, standard residues or X.
 
 ```sh
-./cf-plm --model=esmc-600m --sequence="$SEQ" --out=example
+./cf-plm --model=esmc-600m --sequence="$SEQ" --out=example     # one chain
+./cf-plm --model=esmc-600m --fasta=chains.fa --out=example      # any number, the weights loaded once
+./cf-plm --model=esmc-6b --fasta=chains.fa --layer=40 --out=mid # a middle layer, the blocks past it not run
 ```
 
-Use `esmc-300m` (960 channels), `esmc-600m` (1152), `esmc-6b` (2560) or `esm2-3b` (2560).
-The file `example_embeddings.npy` contains one FP32 row per residue after final LayerNorm, excluding BOS and EOS.
+Use `esmc-300m` (960 channels, 30 blocks), `esmc-600m` (1152, 36), `esmc-6b` (2560, 80) or `esm2-3b` (2560, 36).
+`example_embeddings.npy` holds one float32 row per residue, BOS and EOS excluded. With `--fasta` it holds every
+record's rows in file order, `example_offsets.npy` (int64) each record's first row and then the total, and
+`example_ids.txt` each record's name (its header's first word); each record's rows are exactly what `--sequence`
+gives for it alone. Every record is checked before any weights are fetched.
+
+`--layer=K` picks the state after K blocks: 0 the embedding, the last (the default) after the final LayerNorm, a
+negative K counted back from it (`-1` the last, `-2` the last block's before the LayerNorm). The intermediate states
+are the raw residual stream, numbered as the `esm` package's `hidden_states[K]` and Hugging Face's for ESM2. No block
+past K is run: 200 chains of 100-600 residues on an A100 take 4.9 s at `esmc-6b --layer=18` against 14.9 s at the
+last, and 5.9 s against 10.2 s for `esm2-3b` (weight loading included). On ESM-C 600M's float32 weights every layer
+matches `esm`'s `hidden_states[K]` to 1.4e-6; ESM2's intermediate layers are not checked against a reference.
+
 Weights are af3-any-model's int8 towers, fetched into `~/.cache/localfold` or `--weights-dir=DIR`, or loaded
 directly with `--bundle=DIR`. The ESM-C models are the ones ESMFold2 reads: at 300M and 600M biohub's
-`ESMC-300M-1500000` and `ESMC-600M-1500000`, not the public `ESMC-300M`/`ESMC-600M`. Against the float32 models on 6MRR, the
-int8 300M and 600M states are 1.6e-2 relative RMS (per-residue cosine 0.9998 or better) and ESM2 3B's 1.0e-2
-([dev/af3.md](../dev/af3.md), Chai-1); the 6B is not measured. The ESMFold2-fast folds read LocalFold's int3 ESM-C bundles instead (0.38 at 600M), so their
-`--save-plm-embeddings` is not `cf-plm`'s output unless `cf-plm` is given that bundle.
+`ESMC-300M-1500000` and `ESMC-600M-1500000`, not the public `ESMC-300M`/`ESMC-600M`. Against the float32 models on
+6MRR, the int8 300M and 600M final states are 1.6e-2 relative RMS (per-residue cosine 0.9998 or better) and ESM2
+3B's 1.0e-2 ([dev/af3.md](../dev/af3.md), Chai-1); the 6B is not measured. The folds read the same files, so a
+fold's `--save-plm-embeddings` is `cf-plm`'s output.
+
 On a card with FP8 (compute capability 8.9 and up: L4, RTX, Hopper, Blackwell) the default `--fast` runs ESM-C's
 int8 weights as e4m3 when there is room for the copy, as the folds do - a further approximation, not measured
 against the float models; `--no-fp8` or `--exact` keeps the int8 path. On a card without FP8 (A100, T4) the three

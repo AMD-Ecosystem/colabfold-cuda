@@ -560,9 +560,11 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
 }
 
 // the tower over ids [rows] (seq: each row's chain, attention stays within one): every hidden state handed to
-// onState(k, x) - k 0 the embedding, k 1..layers-1 the blocks', k layers the last block's after final_norm
+// onState(k, x) - k 0 the embedding, k 1..layers-1 the blocks', k layers the last block's after final_norm. lastState
+// below layers stops the tower once that state is handed over (cf-plm --layer: no block past it is run)
 inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::function<void(int, const float*)>& onState,
-                      float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr) {
+                      float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr,
+                      int lastState = -1) {
   size_t R = e.rows; int C = e.model;
   ESMC_ONE_CHAIN = false;
   {
@@ -595,6 +597,7 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
       }
     }
     onState(l, x);
+    if (l == lastState) return;
     esmcBlock(e, x, seq, l, cosSin, shimXn != nullptr);
   }
   layerNorm(x, last, R, C, W(towerKey("final_norm/scale")), nullptr);

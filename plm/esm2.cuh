@@ -252,8 +252,9 @@ inline const float* qkvBias(int layer, int C) {
   return b;
 }
 
-// one chain: ids [n] (its residues, ESM2's alphabet) -> out [n, C], the last state after the final LayerNorm
-inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* out) {
+// one chain: ids [n] (its residues, ESM2's alphabet) -> out [n, C], the last state after the final LayerNorm - or, with
+// state in 0..layers-1, the residual stream after that many blocks (0 the embedding), no block past it run (cf-plm --layer)
+inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* out, int state = -1) {
   int R = n + 2, C = t.C;
   float* x = scratch<float>("esm2.x", (size_t)R * C);
   float* xn = scratch<float>("esm2.xn", (size_t)R * C);
@@ -279,6 +280,10 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
   size_t rcVec = (C & 3) == 0 ? (size_t)R * (C >> 2) : (size_t)R * C;
   size_t r3cVec = (C & 3) == 0 ? (size_t)R * 3 * (C >> 2) : (size_t)R * 3 * C;
   size_t rFfnVec = (t.ffn & 3) == 0 ? (size_t)R * (t.ffn >> 2) : (size_t)R * t.ffn;
+  auto stateOut = [&] {      // (the residues' rows, BOS and EOS dropped)
+    CK(cudaMemcpyAsync(out, x + C, (size_t)n * C * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+  };
+  if (state == 0) { stateOut(); return; }
   for (int l = 0; l < t.layers; ++l) {
     auto N = [&](const char* module, const char* leaf) { return blockName(l, module, leaf); };
     layerNormK<<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(N("attn_norm", "scale")), Wf(N("attn_norm", "offset")));
@@ -301,6 +306,7 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
     biasGeluK<<<blocks(rFfnVec), 256, 0, STREAM>>>(h, Wf(N("fc1", "bias")), R, t.ffn);
     gemm(h, { N("fc2", "weights") }, x, R, t.ffn, C, 1.f);
     biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, Wf(N("fc2", "bias")), R, C);
+    if (l + 1 == state) { stateOut(); return; }
   }
   // the final LayerNorm over the residues only (BOS and EOS dropped)
   layerNormK<<<(n + 7) / 8, 256, 0, STREAM>>>(x + C, out, n, C, Wf("esm2/final_norm/scale"), Wf("esm2/final_norm/offset"));
