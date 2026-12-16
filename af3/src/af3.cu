@@ -139,6 +139,7 @@ static int foldMain(int argc, char** argv) {
   // 5 diffusion samples - where the command does not set them; the plain defaults are the page's
   bool af3Defaults = false, modelDefaults = false, saveEmbeddings = false, saveDistogram = false;
   uint64_t seed = 42; std::string out = "fold.pdb", bundleDir, family, seedsArg, framesDir, esmBundle;
+  bool savePlm = false;
   bool waitInput = false;   // start up (CUDA, the weights on the device) while the input is still being exported
   bool waitForever = false; // ...for as long as it takes: --wait-input=0, which the standalone mode passes - its featuriser
                             // is a thread of this process that always ends in model.idx or model.failed, and an MMseqs2
@@ -169,6 +170,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--frames=", 9)) framesDir = argv[i] + 9;   // each step's prediction, streamed (FrameStreamer)
     else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
     else if (!strcmp(argv[i], "--save-distogram")) saveDistogram = true;
+    else if (!strcmp(argv[i], "--save-plm-embeddings")) savePlm = true;
     else if (!strncmp(argv[i], "--seed=", 7)) seed = strtoull(argv[i] + 7, nullptr, 10);
     else if (!strncmp(argv[i], "--seeds=", 8)) seedsArg = argv[i] + 8;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
@@ -427,7 +429,12 @@ static int foldMain(int argc, char** argv) {
                                   pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
   if (mg::WORLD == 1 && !deepMsaFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast)) return 1;
   bool tf32 = F32_TF32; F32_TF32 = false;          // target_feat once, in full f32: it feeds everything
-  float* tfDev = buildTargetFeat();
+  if (savePlm && (mg::WORLD > 1 || !serveDir.empty() || out == "/dev/null" || inputs.size() != 1 ||
+                  !M.flag("trunk.dialect.chaiTokenEmbedding") || M.has("batch.esmEmbeddings") || !M.len("esm.chainLengths"))) {
+    fprintf(stderr, "--save-plm-embeddings requires one local Chai-1 protein job with its ESM2 tower\n");
+    return 1;
+  }
+  float* tfDev = buildTargetFeat(savePlm ? out : "");
   int tfWidth = (int)M.meta("trunk.embedder.targetFeatWidth");
   F32_TF32 = tf32;
   check("target_feat", tfDev, (size_t)tokens * tfWidth, "oracle.trunk.stages.target_feat");

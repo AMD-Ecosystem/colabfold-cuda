@@ -34,13 +34,13 @@ in [bench/references](bench/references/REPRODUCE.md).
 | `grad/train-boltz2`* | Training (experimental): Boltz-2's own recipe, its structure and confidence stages | [`grad/`](grad/README.md) |
 | `grad/train-protenix`* | Training (experimental): Protenix's own recipe for Protenix-2 | [`grad/`](grad/README.md) |
 | `cf-af2 --relax` | AlphaFold 2's amber relax on the GPU; also an OpenMM plugin for molecular dynamics (omm) | [`omm/`](omm/README.md) |
-| | ESM-C and ESM2, the language models ESMFold2 and Chai-1 read (a library) | [`plm/`](plm/README.md) |
+| `./cf-plm` | Per-residue states from ESM-C and ESM2 | [`plm/`](plm/README.md) |
 | | The featurisers (a job JSON in, each port's input out), the weight fetcher, and the C++ shared with [colabfold-metal](https://github.com/sokrypton/colabfold-metal) | `cpp/` |
 
 `build.sh` builds the `cf-` commands into the top of the checkout. The starred training commands, omm's
 molecular-dynamics tools and the OpenMM plugin are built by hand, with the commands in their READMEs. Each folder
 holds a method's source and its README: every option, what each model takes, its outputs, its accuracy and its
-speed. The seven `cf-` ports also have a regression gate (`gate.py`; MSA Pairformer's is its README's check).
+speed. The `cf-` ports also have a regression gate (`gate.py`; MSA Pairformer's is its README's check).
 Development notes are in [`dev/`](dev/README.md).
 
 ## What you need

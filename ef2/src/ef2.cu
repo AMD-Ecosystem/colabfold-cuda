@@ -6,6 +6,7 @@
 //   ef2 <input dir> --fold-bundle=<dir> --esmc-bundle=<dir> ...   (the page's bundles, read as they are)
 #include "../../cpp/featurise/standalone_api.h"
 #include "inference.cuh"
+#include "../../plm/export.cuh"
 #include "shim.cuh"         // (ESM-C's tower is plm/esmc.cuh)
 #include "walks.inc"        // (af3-any-model's ESMFold2 blobs, as published: ef2/make_walk.py)
 #include "small_walk.cuh"
@@ -76,7 +77,7 @@ static std::string writeWarmInput(int T, int A) {
 // one input, loaded: the whole fold. warm: the same launches on a synthetic input, nothing printed or
 // written - every weight conversion, cuBLAS plan and kernel module loaded while the real input is exported
 struct Opts { std::string dir, oracle, out; uint64_t seed; SamplerSettings sampler; bool profile; bool stepsGiven = false;
-              int passes = 0; InferenceOptions options; };     // (--passes=N: the trunk's passes; 0 the bundle's, meta/loops + 1, else 4)
+              int passes = 0; InferenceOptions options; bool savePlm = false; };     // (--passes=N: the trunk's passes; 0 the bundle's, meta/loops + 1, else 4)
 // --frames=DIR: the trunk's contact map (contacts-00-of-01.u8, a byte a pair) and every sampler step's
 // prediction (frame-SSSS-NNNN.pdb), written through common.cuh's AsyncTap so the fold does not wait for them
 static std::string FRAMES_DIR;
@@ -239,6 +240,7 @@ static int foldInput(const Opts& o, bool warm) {
     say("tower back on the device in %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     t0 = std::chrono::steady_clock::now();
   }
+  if (o.savePlm && !warm && !e.rows) { fprintf(stderr, "no protein chain to export\n"); return 1; }
   const int* ids = Idev("lm/ids");
   if (!warm && opts.lmMask > 0 && e.rows) {
     int* masked = scratch<int>("shim.masked", e.rows);
@@ -247,6 +249,17 @@ static int foldInput(const Opts& o, bool warm) {
   }
   languageModel(e, ids, Idev("lm/sequence_id"), Idev("lm/token_to_row"), T, lmZ,
                 [&](int k, const float* x) {
+                  if (o.savePlm && !warm && k == e.layers) {
+                    std::vector<int> lengths;
+                    const int* chain = M.i("lm/sequence_id");
+                    for (int start = 0, end; start < e.rows; start = end) {
+                      end = start + 1;
+                      while (end < e.rows && chain[end] == chain[start]) ++end;
+                      if (end - start < 3) { fprintf(stderr, "invalid protein chain\n"); lfExit(1); }
+                      lengths.push_back(end - start - 2);
+                    }
+                    savePlmRows(out, x, e.model, lengths, true);
+                  }
                   if (check) gatherStateK<<<blocks((size_t)T * e.model), 256, 0, STREAM>>>(x, Idev("lm/token_to_row"),
                                                                                          hidden, T, states, k, e.model);
                 });
@@ -571,6 +584,7 @@ static int foldMain(int argc, char** argv) {
   InferenceOptions options;
   // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (af3's common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
+  bool savePlm = false;
   std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0; bool defaults = false;
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
@@ -580,6 +594,7 @@ static int foldMain(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--fold-bundle=", 14)) foldBundle = argv[i] + 14;
+    else if (!strcmp(argv[i], "--save-plm-embeddings")) savePlm = true;
     else if (!strncmp(argv[i], "--esmc-bundle=", 14)) esmcBundle = argv[i] + 14;
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
@@ -647,7 +662,11 @@ static int foldMain(int argc, char** argv) {
   { void* ws; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(H, ws, 64 << 20)); }   // graph capture needs it
   auto tCtx = std::chrono::steady_clock::now();
   if (defaults && passes == 0) passes = RUN_DEFAULT_PASSES;
-  Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes, options};
+  if (savePlm && (mg::WORLD > 1 || !serveDir.empty() || out == "/dev/null")) {
+    fprintf(stderr, "--save-plm-embeddings requires one local ESMFold2 job\n");
+    return 1;
+  }
+  Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes, options, savePlm};
   // The warm-up runs WHILE the weights go up (0.24 s for 2.9 GB, the GPU otherwise idle): its kernels
   // read a copy still arriving, so its answers are garbage, and everything derived from the weights
   // is forgotten after it. The warm fold needs only the shapes - it loads every kernel module and
