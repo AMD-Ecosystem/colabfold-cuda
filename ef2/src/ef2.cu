@@ -433,8 +433,9 @@ static int foldInput(const Opts& o, bool warm) {
     }
     if (EF2_ZS) {                                 // (several GPUs: each rank's rows, all-gathered - mgtrunk.cuh)
       contacts = shardedContactsEf2(T, C, bins, [&](const float* dg, size_t p0, size_t n, float* out) {
-        contactsK<<<blocks(n), 256, 0, STREAM>>>(dg, Idev("contact_bins") + p0, out, n, bins);
+        if (haveBins) contactsK<<<blocks(n), 256, 0, STREAM>>>(dg, Idev("contact_bins") + p0, out, n, bins);
       }, save);
+      if (!haveBins) contacts.clear();   // (only the distogram asked for: an input with no contact bins has no map)
     } else {
     float* probs = haveBins ? scratch<float>("dg.contacts", P) : nullptr;
     auto takeLogits = [&](const float* dg, size_t p0, size_t n) {

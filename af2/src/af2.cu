@@ -202,6 +202,7 @@ static std::string writeWarmInput(int L, int N, int E, int T) {
 // where the weights carry its head (the page's multimer bundle does not), the token layout - and
 // <stem>_summary_confidences.json (pTM, ipTM for a complex, mean pLDDT)
 static inline std::vector<float> contactsChunked(const float* pair, int L);   // (below)
+static inline void distogramChunked(const float* pair, int L, const std::string& path);   // (below)
 static LF_TLS bool saveDistogram = false;   // --save-distogram: <stem>_distogram.npy, the head's probabilities, as cf-af3's
 void writeConfidences(const std::string& pdb, const float* pair, int L, const float* mask37, const std::vector<int>& aatype,
                              const std::vector<int>& asym, const std::vector<int>& ri, int firstAsym,
@@ -225,17 +226,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
   }
   if (saveDistogram) {   // the distogram head's probabilities (L x L x 64, softmax over the bins), as cf-af3 writes them
     if (!M.has("w/distogram_head/half_logits/weights")) { fprintf(stderr, "--save-distogram: this checkpoint has no distogram head\n"); lfExit(1); }
-    float* dh = scratch<float>("head.dgramHalf", pairs * 64); float* dg = scratch<float>("head.dgram", pairs * 64);
-    linearB(pair, "distogram_head/half_logits", -1, dh, pairs, 128, 64);
-    symmetriseK<<<blocks(pairs * 64), 256, 0, STREAM>>>(dh, dg, L, 64);
-    std::vector<float> p = download(dg, pairs * 64);
-    for (size_t q = 0; q < pairs; ++q) {   // (max-shifted, the sum in double: af3.cu's)
-      float* r = p.data() + q * 64; float mx = r[0];
-      for (int b = 1; b < 64; ++b) mx = std::max(mx, r[b]);
-      double sum = 0; for (int b = 0; b < 64; ++b) { r[b] = std::exp(r[b] - mx); sum += r[b]; }
-      for (int b = 0; b < 64; ++b) r[b] = (float)(r[b] / sum);
-    }
-    writeNpy(stem + "_distogram.npy", p, {(size_t)L, (size_t)L, (size_t)64});
+    distogramChunked(pair, L, stem + "_distogram.npy");
   }
   auto chainId = [&](int i) { return cifPath(pdb) ? chainLabel(asym[i] - firstAsym + 1) : std::string(1, pdbChain(asym[i] - firstAsym)); };
   auto matrix = [&](FILE* f, const std::vector<float>& m) {
@@ -368,6 +359,31 @@ inline std::vector<float> contactsChunked(const float* pair, int L) {
   std::vector<float> out = download(c, pairs);
   releaseScratch({ "head.rowsT", "head.dgramHalf", "head.dgramHalfT", "head.contact" });
   return out;
+}
+// --save-distogram: the distogram head's probabilities (L x L x 64, the softmax over the bins), written a block of rows at
+// a time as contactsChunked computes them - the [pairs, 64] logits are never whole, on the device or on the host
+inline void distogramChunked(const float* pair, int L, const std::string& path) {
+  size_t R = std::max<size_t>(1, std::min<size_t>(L, AF2_CHUNK / ((size_t)L * 128)));
+  float* rowsT = scratch<float>("head.rowsT", R * L * 128);
+  float* a = scratch<float>("head.dgramHalf", R * L * 64); float* b = scratch<float>("head.dgramHalfT", R * L * 64);
+  FILE* f = openNpy(path, {(size_t)L, (size_t)L, (size_t)64});
+  for (size_t r0 = 0; r0 < (size_t)L; r0 += R) {
+    size_t r = std::min(R, (size_t)L - r0), rows = r * L;
+    linearB(pair + r0 * L * 128, "distogram_head/half_logits", -1, a, rows, 128, 64);
+    gatherColumnsK<<<blocks(rows * 128), 256, 0, STREAM>>>(pair, rowsT, L, 128, r0, r);
+    linearB(rowsT, "distogram_head/half_logits", -1, b, rows, 128, 64);
+    addK2<<<blocks(rows * 16), 256, 0, STREAM>>>(a, b, rows * 64);     // (a row's half plus the transposed pair's)
+    std::vector<float> p = download(a, rows * 64);
+    for (size_t q = 0; q < rows; ++q) {   // (max-shifted, the sum in double: af3.cu's)
+      float* v = p.data() + q * 64; float mx = v[0];
+      for (int k = 1; k < 64; ++k) mx = std::max(mx, v[k]);
+      double sum = 0; for (int k = 0; k < 64; ++k) { v[k] = std::exp(v[k] - mx); sum += v[k]; }
+      for (int k = 0; k < 64; ++k) v[k] = (float)(v[k] / sum);
+    }
+    fwrite(p.data(), sizeof(float), p.size(), f);
+  }
+  closeNpy(f, path);
+  releaseScratch({ "head.rowsT", "head.dgramHalf", "head.dgramHalfT" });
 }
 inline void paeChunked(const float* pair, int L, const std::function<void(const float*, size_t, size_t)>& onChunk) {
   size_t pairs = (size_t)L * L, per = std::max<size_t>(1, std::min(pairs, AF2_CHUNK / 64));
