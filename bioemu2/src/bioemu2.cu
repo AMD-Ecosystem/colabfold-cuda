@@ -35,7 +35,7 @@ static std::string readText(const std::string& path) {
 
 struct Opts { std::string dir, oracle, out = "fold.pdb"; uint64_t seed = 0; int samples = 5; int steps = 200;
               double stepScale = -1; int passes = 4; std::string sampler = "edm", potentials;
-              bool defaults = false, samplesGiven = false; };
+              bool defaults = false, samplesGiven = false, seedGiven = false; };
 
 // ---- steering: the input's tables (steer/*, steering-tables.js's, the featuriser's --steering) as steer.h reads them
 static be2steer::Tables steerTables() {
@@ -295,7 +295,10 @@ static double checkRealAtoms(const char* label, const float* d, const std::strin
   printf("  %-30s relRMS %.3e\n", label, r);
   return r;
 }
-static int foldInput(const Opts& o) {
+static int foldInput(const Opts& given) {
+  // --seed, else the job's modelSeeds[0] (the featuriser's job.seed, af3's rule), else 0
+  Opts o = given;
+  if (!o.seedGiven && M.has("job.seed")) o.seed = (uint64_t)M.meta("job.seed");
   SAMPLER_COND.forget();       // (a fold's conditioning is its own: sampler.cuh)
   GEMM_HALF = false;
   auto t0 = std::chrono::steady_clock::now();
@@ -490,7 +493,7 @@ static int foldInput(const Opts& o) {
 // a fold's own settings, as a cold fold and a served job both take them
 static bool flagInto(const std::string& f, Opts& o) {
   if (!f.compare(0, 6, "--out=")) o.out = f.substr(6);
-  else if (!f.compare(0, 7, "--seed=")) o.seed = strtoull(f.c_str() + 7, nullptr, 10);
+  else if (!f.compare(0, 7, "--seed=")) { o.seed = strtoull(f.c_str() + 7, nullptr, 10); o.seedGiven = true; }
   else if (!f.compare(0, 8, "--steps=")) o.steps = atoi(f.c_str() + 8);
   else if (!f.compare(0, 10, "--samples=")) { o.samples = atoi(f.c_str() + 10); o.samplesGiven = true; }
   else if (f == "--defaults") o.defaults = true;    // the vendor's `bioemu2` CLI where unset (optsValid)

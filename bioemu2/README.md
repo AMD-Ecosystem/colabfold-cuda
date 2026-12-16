@@ -42,7 +42,7 @@ There are no templates and no alignment search: bring an alignment with `--a3m` 
 | `--out=<path>` | `fold.pdb` | sample 0 goes here, sample k > 0 to `<stem>_sample-<k>.pdb` |
 | `--samples=N` | 5 | samples (all through each denoiser call together); with a propagation, the number of trajectories |
 | `--steps=N` | 200 | sampler steps (at least 2) |
-| `--seed=N` | 0 | the sampler's noise. This port draws its own noise, so a seed gives a different sample from the reference's |
+| `--seed=N` | a `--job`'s first `modelSeeds`, else 0 | the sampler's noise. This port draws its own noise, so a seed gives a different sample from the reference's |
 | `--passes=N` | 4 | trunk passes |
 | `--defaults` | | the vendor's `bioemu2` CLI where the command sets none: 8 samples (its `--num-samples`). Its sampler (`edm`), 200 steps and 4 passes are already the defaults |
 | `--mode=structure\|equilibrium` | structure (equilibrium with `--propagate-from`) | `equilibrium` samples the equilibrium ensemble (method token 4, step scale 1.0) instead of a structure (7, 1.5) |
