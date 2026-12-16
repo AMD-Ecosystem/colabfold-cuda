@@ -5,6 +5,7 @@
 //   ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--fast]
 //   ef2 <input dir> --fold-bundle=<dir> --esmc-bundle=<dir> ...   (the page's bundles, read as they are)
 #include "../../cpp/featurise/standalone_api.h"
+#include "inference.cuh"
 #include "shim.cuh"         // (ESM-C's tower is plm/esmc.cuh)
 #include "walks.inc"        // (af3-any-model's ESMFold2 blobs, as published: ef2/make_walk.py)
 #include "small_walk.cuh"
@@ -21,6 +22,12 @@ __global__ void gatherStateK(const float* x, const int* tokenToRow, float* out, 
   if (t >= (size_t)T * C) return;
   int token = (int)(t / C), c = (int)(t % C), r = tokenToRow[token];
   out[((size_t)token * states + k) * C + c] = r < 0 ? 0.f : x[(size_t)r * C + c];
+}
+
+// One draw per ESM-C row, identical on every rank. Keep BOS, PAD and EOS (0, 1, 2) and the input ids intact.
+__global__ void maskLmK(const int* ids, int* masked, int rows, float p, uint64_t seed) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < rows) masked[i] = ids[i] > 2 && uniform01(seed, 0x4c4d, i) < p ? 32 : ids[i];
 }
 
 // a synthetic input of T tokens and A atoms (what export_input.mjs writes, its values arbitrary but
@@ -69,7 +76,7 @@ static std::string writeWarmInput(int T, int A) {
 // one input, loaded: the whole fold. warm: the same launches on a synthetic input, nothing printed or
 // written - every weight conversion, cuBLAS plan and kernel module loaded while the real input is exported
 struct Opts { std::string dir, oracle, out; uint64_t seed; SamplerSettings sampler; bool profile; bool stepsGiven = false;
-              int passes = 0; };     // (--passes=N: the trunk's passes; 0 the bundle's, meta/loops + 1, else 4)
+              int passes = 0; InferenceOptions options; };     // (--passes=N: the trunk's passes; 0 the bundle's, meta/loops + 1, else 4)
 // --frames=DIR: the trunk's contact map (contacts-00-of-01.u8, a byte a pair) and every sampler step's
 // prediction (frame-SSSS-NNNN.pdb), written through common.cuh's AsyncTap so the fold does not wait for them
 static std::string FRAMES_DIR;
@@ -109,6 +116,23 @@ static int foldInput(const Opts& o, bool warm) {
     sampler.p = M.meta("meta/samplerRho"); sampler.sMin = M.meta("meta/samplerSigmaMin");
     sampler.sMax = M.meta("meta/samplerSigmaMax"); sampler.maxSigma = M.meta("meta/samplerMaxSigma");
   }
+  InferenceOptions opts = o.options;
+  if (!warm && opts.overrides()) {
+    if (!oracle.empty()) {
+      fprintf(stderr, "--oracle fixes the language model and MSA draws: no inference overrides\n");
+      return 1;
+    }
+    if ((opts.msaDepth || opts.msaMask >= 0) && !hasMsaEncoder()) {
+      fprintf(stderr, "--msa-max-depth and --msa-column-mask-rate require a model with an MSA encoder\n");
+      return 1;
+    }
+    if (opts.lmDropout >= 0 && !parcaeRecycle()) {
+      fprintf(stderr, "--lm-dropout requires a released model with the language-model recycle\n");
+      return 1;
+    }
+  }
+  if (opts.lmDropout < 0) opts.lmDropout = EF2_FOLD_LM_DROPOUT;
+  if (hasMsaEncoder() && !opts.msaDepth) opts.msaDepth = (int)M.meta("meta/msaMaxDepth");
   bool profile = o.profile && !warm;
   auto say = [&](const char* fmt, auto... v) { if (!warm && mg::RANK == 0) printf(fmt, v...); };
   // --mem: device memory in use at each phase boundary (common.cuh's report, with the largest holders)
@@ -215,7 +239,13 @@ static int foldInput(const Opts& o, bool warm) {
     say("tower back on the device in %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     t0 = std::chrono::steady_clock::now();
   }
-  languageModel(e, Idev("lm/ids"), Idev("lm/sequence_id"), Idev("lm/token_to_row"), T, lmZ,
+  const int* ids = Idev("lm/ids");
+  if (!warm && opts.lmMask > 0 && e.rows) {
+    int* masked = scratch<int>("shim.masked", e.rows);
+    maskLmK<<<blocks(e.rows), 256, 0, STREAM>>>(ids, masked, e.rows, opts.lmMask, seed);
+    ids = masked;
+  }
+  languageModel(e, ids, Idev("lm/sequence_id"), Idev("lm/token_to_row"), T, lmZ,
                 [&](int k, const float* x) {
                   if (check) gatherStateK<<<blocks((size_t)T * e.model), 256, 0, STREAM>>>(x, Idev("lm/token_to_row"),
                                                                                          hidden, T, states, k, e.model);
@@ -288,17 +318,18 @@ static int foldInput(const Opts& o, bool warm) {
     zInit(T, C, sInputs, Si, parcae ? nullptr : lmZ, zi, check);
     if (hasMsaEncoder()) {            // the full ESMFold2: the alignment's encoder over z_init, which it replaces
       auto m0 = std::chrono::steady_clock::now();
-      msaEncode(zi, sInputs, T, C, Si, seed, check);     // (an oracle check: every row, no column mask - oracle_full.py's)
+      const int depth = opts.msaDepth;
+      msaEncode(zi, sInputs, T, C, Si, seed, check, 0, depth, opts.msaMask);     // (an oracle check: every row, no column mask - oracle_full.py's)
       // biohub's encoder runs every pass on a fresh row draw: past msaMaxDepth rows each pass rebuilds z_init and
       // encodes its own (msa.cuh, msaEncode's pass); within it every draw is the whole alignment and pass 0's serves all
-      if (!check && (int)M.meta("meta/msa_depth") > (int)M.meta("meta/msaMaxDepth"))
+      if (!check && (int)M.meta("meta/msa_depth") > depth)
         EF2_PASS_MSA = [=](float* z0, int pass) {
           zInit(T, C, sInputs, Si, nullptr, z0, false);
-          msaEncode(z0, sInputs, T, C, Si, seed, false, pass);
+          msaEncode(z0, sInputs, T, C, Si, seed, false, pass, depth, opts.msaMask);
         };
       CK(cudaStreamSynchronize(STREAM));
       say("msa encoder %.1f ms (%d rows)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m0).count(),
-          std::min((int)M.meta("meta/msa_depth"), (int)M.meta("meta/msaMaxDepth")));
+          std::min((int)M.meta("meta/msa_depth"), depth));
     }
     if (!parcae) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(lmZ)); lmZ = nullptr; }
   }
@@ -329,9 +360,10 @@ static int foldInput(const Opts& o, bool warm) {
     releaseScratch(); trimPool();
     mem("before the sharded trunk"); mg::segmentReport("before the sharded trunk");
     EF2_MG_SINPUTS = sInputs; EF2_MG_SI = Si;      // (the full model's alignment encoder: mgtrunk.cuh)
-    z = shardedTrunkEf2(T, C, passes, seed);         // (this rank's rows, bf16, indexed by the global pair: EF2_ZS)
+    z = shardedTrunkEf2(T, C, passes, seed, opts);         // (this rank's rows, bf16, indexed by the global pair: EF2_ZS)
     if (world > 1) say("trunk across %d GPUs\n", world);
-  } else foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost, check);   // (an oracle check: zero start, no dropout)
+  } else foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost, check,
+                      opts.lmDropout);   // (an oracle check: zero start, no dropout)
   EF2_PASS_MSA = nullptr;
   if (lmZ) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(lmZ)); lmZ = nullptr; }
   if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(25); }
@@ -345,47 +377,72 @@ static int foldInput(const Opts& o, bool warm) {
   // under each pair's threshold, the bins the exporter counted) - for the confidences file, and with
   // --frames tapped to the page before the sampler runs, as the page shows its own
   std::vector<float> contacts;
-  if (!warm && M.has("contact_bins")) {
-    int bins = (int)M.meta("meta/distogramBins");
-    if ((int)M.meta("meta/contactBinsFor") != bins) {
+  const bool haveBins = M.has("contact_bins");
+  if (!warm && (haveBins || opts.distogram)) {
+    const int bins = (int)dimOf("f/distogram/weights", 1);
+    if (haveBins && (int)M.meta("meta/contactBinsFor") != bins) {
       fprintf(stderr, "the input's contact bins were counted for a %d-bin distogram and this one has %d\n",
               (int)M.meta("meta/contactBinsFor"), bins);
       return 1;
     }
     size_t P = (size_t)T * T;
+    // The projection already visits the pairs in order. On several GPUs rank 0 reads each share in turn.
+    std::string path;
+    FILE* logits = nullptr;
+    std::vector<float> block;
+    std::function<void(const float*, size_t)> save;
+    if (opts.distogram) {
+      path = confidenceStem(out) + "_distogram_logits.npy";
+      if (mg::RANK == 0) logits = openNpy(path, {(size_t)T, (size_t)T, (size_t)bins});
+      save = [&](const float* dg, size_t n) {
+        CK(cudaStreamSynchronize(STREAM));
+        const size_t chunk = 2 << 20;     // at most 8 MiB on the host, even for a whole share
+        for (size_t i = 0; i < n * bins; i += chunk) {
+          block.resize(std::min(chunk, n * bins - i));
+          CK(cudaMemcpy(block.data(), dg + i, block.size() * sizeof(float), cudaMemcpyDefault));
+          if (fwrite(block.data(), sizeof(float), block.size(), logits) != block.size()) {
+            fprintf(stderr, "cannot write %s\n", path.c_str()); lfExit(1);
+          }
+        }
+      };
+    }
     if (EF2_ZS) {                                 // (several GPUs: each rank's rows, all-gathered - mgtrunk.cuh)
       contacts = shardedContactsEf2(T, C, bins, [&](const float* dg, size_t p0, size_t n, float* out) {
         contactsK<<<blocks(n), 256, 0, STREAM>>>(dg, Idev("contact_bins") + p0, out, n, bins);
-      });
+      }, save);
     } else {
-    float* probs = scratch<float>("dg.contacts", P);
+    float* probs = haveBins ? scratch<float>("dg.contacts", P) : nullptr;
+    auto takeLogits = [&](const float* dg, size_t p0, size_t n) {
+      if (probs) contactsK<<<blocks(n), 256, 0, STREAM>>>(dg, Idev("contact_bins") + p0, probs + p0, n, bins);
+      if (save) save(dg, n);
+    };
     if (tight || EF2_Z16) {
       // on a card short of room a block of pair positions at a time: z + z^T, the projection, the contact mass -
       // never the symmetrised pair (5.9 GB at 2400 tokens) or the logits (2.95 GB) whole; the same arithmetic
-      int Bn = (int)dimOf("f/distogram/weights", 1);
-      size_t per = std::max<size_t>(1, std::min(P, ((size_t)64 << 20) / std::max(C, Bn)));
+      size_t per = std::max<size_t>(1, std::min(P, ((size_t)64 << 20) / std::max(C, bins)));
       float* zs = scratch<float>("dg.symRows", per * C); float* dg = scratch<float>("dg.logitRows", per * bins);
       for (size_t p0 = 0; p0 < P; p0 += per) {
         size_t n = std::min(per, P - p0);
         symmetriseRowsK<<<blocks(n * C), 256, 0, STREAM>>>(z, zs, p0, n, T, C, EF2_Z16);
-        gemm(zs, F("distogram/weights"), dg, n, C, Bn);
-        addBias(dg, distogramBias(), n, Bn);
-        contactsK<<<blocks(n), 256, 0, STREAM>>>(dg, Idev("contact_bins") + p0, probs + p0, n, bins);
+        gemm(zs, F("distogram/weights"), dg, n, C, bins);
+        addBias(dg, distogramBias(), n, bins);
+        takeLogits(dg, p0, n);
       }
     } else {
       float* dg = scratch<float>("dg.logits", P * bins);
       distogram(z, T, C, dg);
-      contactsK<<<blocks(P), 256, 0, STREAM>>>(dg, Idev("contact_bins"), probs, P, bins);
+      takeLogits(dg, 0, P);
     }
-    if (!FRAMES_DIR.empty()) {
+    if (probs && !FRAMES_DIR.empty()) {
       TAP().reserve(1, P);
       unsigned char* bytes = scratch<unsigned char>("dg.contacts8", P);
       quantiseK<<<blocks(P), 256, 0, STREAM>>>(probs, bytes, P, 1.f / 255);
       std::string path = FRAMES_DIR + "/contacts-00-of-01.u8";
       TAP().offer({{bytes, P}}, [path, P](const char* host, const std::vector<size_t>&) { writeWhole(path, host, P); });
     }
-    contacts = download(probs, P);
+    if (probs) contacts = download(probs, P);
     }
+    if (logits) closeNpy(logits, path);
     if (tight) releaseScratch();
   }
   if (check) {                                   // (nothing else reads the distogram)
@@ -471,14 +528,14 @@ static int foldInput(const Opts& o, bool warm) {
   Confidence conf;
   if (split) {                          // (several GPUs: the head sharded as the trunk is - mgtrunk.cuh - then the others leave)
     unparkShareEf2(T, C, shareKept);
-    conf = confidenceHeadSharded(T, A, sInputs, Si, xd, shareKept);
+    conf = confidenceHeadSharded(T, A, sInputs, Si, xd, shareKept, opts.scores);
     mg::release({ "" }, mg::FINAL);
     if (mg::RANK != 0) mg::leave();
     mg::finish();
     mg::WORLD = 1; SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr; EF2_SPLIT = false;
   } else {
     if (EF2_Z16) releaseScratch();              // (the head reads the parked bf16 pair itself: zTrunk null)
-    conf = confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, true, z16Kept);   // (z is read by nothing after)
+    conf = confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, true, z16Kept, !warm && opts.scores);   // (z is read by nothing after)
   }
   mem("confidence");
   say("confidence %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -511,6 +568,7 @@ static bool inputsWindowFlag(const char* f) {
 }
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--fast]\n"); return 1; }
+  InferenceOptions options;
   // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (af3's common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
   std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0; bool defaults = false;
@@ -539,6 +597,7 @@ static int foldMain(int argc, char** argv) {
       passes = atoi(argv[i] + 9);
       if (passes < 1) { fprintf(stderr, "--passes=N takes N >= 1\n"); return 1; }
     }
+    else if (int r = options.flag(argv[i])) { if (r < 0) return 1; }
     else if (int r = samplerFlag(argv[i], sampler)) { if (r < 0) return 1; }                         // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;   // stay up, folding each job dropped there
     else if (inputsWindowFlag(argv[i])) {}                             // --inputs-window=128: biohub's (the default); 0: dense
@@ -588,7 +647,7 @@ static int foldMain(int argc, char** argv) {
   { void* ws; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(H, ws, 64 << 20)); }   // graph capture needs it
   auto tCtx = std::chrono::steady_clock::now();
   if (defaults && passes == 0) passes = RUN_DEFAULT_PASSES;
-  Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes};
+  Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes, options};
   // The warm-up runs WHILE the weights go up (0.24 s for 2.9 GB, the GPU otherwise idle): its kernels
   // read a copy still arriving, so its answers are garbage, and everything derived from the weights
   // is forgotten after it. The warm fold needs only the shapes - it loads every kernel module and
@@ -665,6 +724,7 @@ static int foldMain(int argc, char** argv) {
           j.passes = atoi(f.c_str() + 9);
           if (j.passes < 1) { fprintf(stderr, "--passes=N takes N >= 1\n"); return 1; }
         }
+        else if (int r = j.options.flag(f)) { if (r < 0) return 1; }
         else if (int r = samplerFlag(f.c_str(), j.sampler)) { if (r < 0) return 1; }
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
         else if (inputsWindowFlag(f.c_str())) {}
@@ -679,7 +739,7 @@ static int foldMain(int argc, char** argv) {
         }
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, --steps, "
-                          "--passes, --defaults, --msa-draw, the sampler's, --frames, --inputs-window, --profile); the rest are the server's, given "
+                          "--passes, --defaults, --msa-draw, inference and sampler options, --frames, --inputs-window, --profile); the rest are the server's, given "
                           "when it starts\n", f.c_str());
           return 1;
         }
@@ -725,6 +785,11 @@ int main(int argc, char** argv) {
         }
     mg::launch(world);
   }
-  if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("ef2", argc, argv, foldMain);
+  if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) {
+    int rc = lf::standalone::main("ef2", argc, argv, foldMain);
+    for (int i = 1; i < argc; ++i)
+      if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { inferenceHelp(); break; }
+    return rc;
+  }
   return foldMain(argc, argv);
 }
