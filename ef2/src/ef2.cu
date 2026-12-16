@@ -708,7 +708,7 @@ static int foldMain(int argc, char** argv) {
   printf("loaded in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count());
   int rc = foldInput(o, false);
   if (DETACH && rc == 0) { printf("ef2: done\n"); fflush(stdout); fflush(stderr); fclose(stdout); }
-  finish(rc);
+  return rc;
 }
 
 // `esmfold2 --job=<job.json> --out=<pdb>` (any first argument that is a flag): the whole protocol in this one process -
