@@ -19,12 +19,13 @@ Use `--no-fp8` if only one path has enough memory for the FP8 weights.
 ## ESM3 Small Open parity
 
 Build `cf-plm` and set `SNAPSHOT` to the local ESM3 Small Open snapshot containing `data/weights/` and `data/1utn.pdb`.
-Generate FP32 references with the ESM SDK (`esm==3.4.3`) on CUDA, then test each installed bundle separately.
+Generate FP32 references with the ESM SDK (`esm==3.4.3`) on CUDA, then test each blob, in a directory of its own. `SNAPSHOT` is `biohub/esm3-sm-open-v1` (it was
+`EvolutionaryScale/esm3-sm-open-v1`).
 
 ```sh
 python plm/test_esm3.py refs --snapshot "$SNAPSHOT"
-python plm/test_esm3.py refs --bundle "$HOME/.cache/localfold/af3am-esm3" --require-bf16
-python plm/test_esm3.py refs --bundle "$HOME/.cache/localfold/af3am-esm3-int8" --int8 --require-bf16
+python plm/test_esm3.py refs --bundle "$HOME/.cache/localfold/af3am-esm3" --int8 --require-bf16   # (what cf-plm fetched)
+python plm/test_esm3.py refs --bundle <a directory holding lm/esm3.bin.zst> --require-bf16
 ```
 
 Five 1UTN fixtures cover sequence alone, full coordinates, a 10-residue chain, a 32-residue chain with 24 missing frames and an extended chain with a missing frame.

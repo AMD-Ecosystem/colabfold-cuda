@@ -131,11 +131,8 @@ static int run(int argc, char** argv) {
   if (model == "esm3-small") {
     if (!fasta.empty() || !layerArg.empty() || sequence.empty() == input.empty() || (fast && exact) || out.empty())
       throw std::runtime_error(std::string("ESM3 requires one sequence or JSON input and exports the final layer only\n") + USAGE);
-    if (bundle.empty()) {
-      bundle = (home.empty() ? lf::fetch::home() : home) + "/af3am-esm3";
-      if (!lf::fetch::exists(bundle + "/esm3.bin.zst"))
-        throw std::runtime_error("install esm3.bin.zst in " + bundle + " or pass --weights=DIR (see plm/README.md)");
-    }
+    // af3-any-model's int8 ESM3 (lm/esm3.int8.bin.zst), fetched; --weights= names another (the float lm/esm3.bin.zst)
+    if (bundle.empty()) bundle = lf::fetch::blob(home.empty() ? lf::fetch::home() : home, "esm3");
     return esm3forward::embeddings(sequence, input, bundle, out, !exact);
   }
   if (!input.empty()) throw std::runtime_error("--input requires esm3-small");

@@ -70,11 +70,13 @@ With `cf-ef2` also built, run `python plm/gate.py esmc-600m` to compare standalo
 
 ## ESM3 Small Open
 
-Save [esm3.bin.zst](https://huggingface.co/daylight-00/af3-any-model#installation) in `~/.cache/localfold/af3am-esm3/` or `<weights-dir>/af3am-esm3/`.
-Before replacing weights, move the entire old directory aside to avoid reusing its decompression cache.
-Use `--weights=DIR` for a separate directory containing the optional `esm3.int8.bin.zst`, or [export either file](../dev/tools/export_esm3.py) from the original checkpoints.
+Its weights are af3-any-model's `lm/esm3.int8.bin.zst` (biohub's [esm3-sm-open-v1](https://huggingface.co/biohub/esm3-sm-open-v1), MIT, with its
+structure encoder; 1.4 GB), fetched into `~/.cache/localfold/af3am-esm3` or `--weights-dir=DIR` on first use. For the
+float weights, download `lm/esm3.bin.zst` (2.2 GB) into a directory of its own and pass `--weights=DIR`. Both were
+written by [`dev/tools/export_esm3.py`](../dev/tools/export_esm3.py) from the original checkpoints.
 The default `--fast` uses BF16 backbone projections with FP32 accumulation when supported and memory permits, otherwise FP32.
-Structure tokenization stays in FP32. Use `--exact` with the standard weights for FP32 reference results.
+Structure tokenization stays in FP32. For float32 reference results, use `--exact` with the float weights: against biohub's own model on five 1UTN cases
+the largest relative L2 is 1.8e-6 (`--exact`, float weights), 2.6e-3 (`--fast`, float) and 1.1e-2 (`--fast`, int8).
 
 ```sh
 ./cf-plm --model=esm3-small --sequence="$SEQ" --out=seq

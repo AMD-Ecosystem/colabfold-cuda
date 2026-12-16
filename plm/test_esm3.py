@@ -64,6 +64,9 @@ def check_storage(blob, int8):
     assert all(dtypes[k] == "float32" for k in scales)
 
 
+ESM3_SINCE = "e469ca1e7cb5c2fe0a86d80aeb873b2f4ded5438"   # (cpp/featurise/fetch.h: the esm3 entry's since)
+
+
 def check(bundle, refs, work, int8, require_bf16):
     blob = bundle / ("esm3.int8.bin.zst" if int8 else "esm3.bin.zst")
     if list(bundle.glob("*.bin.zst")) != [blob] or (bundle / "manifest.json").exists():
@@ -105,12 +108,14 @@ def check(bundle, refs, work, int8, require_bf16):
     cache.mkdir(parents=True)
     args = [exe, "--model=esm3-small", "--input=" + str((refs / "SX.json").resolve())]
     root = f"--weights-dir={cache.parent}"
-    for flags in ([root], [root, cli[-1]], [cli[-1], "--fast", "--exact"],
+    for flags in ([root, cli[-1]], [cli[-1], "--fast", "--exact"],
                   [cli[-1], "--fasta=x.fa"], [cli[-1], "--layer=1"]):
         result = subprocess.run([*args, *flags], cwd=work, capture_output=True)
         assert result.returncode == 1 and b"cf-plm:" in result.stderr
-    if not int8:
+    if int8:
+        # the cache as cf-plm's fetch leaves it (fetch.h: the int8 blob and its .source), so nothing is downloaded
         (cache / blob.name).symlink_to(blob.resolve())
+        (cache / ".source").write_text(f"https://huggingface.co/sokrypton/af3-any-model/resolve/{ESM3_SINCE}/lm/{blob.name}")
         for flags, home in [([], work), ([root], work / "empty")]:
             subprocess.run([*args, *flags, "--out=cached"], cwd=work, env=dict(os.environ, HOME=str(home)), check=True)
             check_storage(cache / blob.name, int8)
