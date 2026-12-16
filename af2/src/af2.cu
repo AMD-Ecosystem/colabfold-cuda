@@ -1084,6 +1084,9 @@ static int multiMain(int argc, char** argv) {
       std::vector<char*> a{ argv[0] };
       for (auto& s : groups[g]) a.push_back(const_cast<char*>(s.c_str()));
       codes[g] = foldMain((int)a.size(), a.data());
+      // (a lane that fails - before it serves, or out of its server - ends the process: its serve directory would
+      // otherwise go unanswered while the others keep the process up, and a client wait on it for ever)
+      if (codes[g]) { fprintf(stderr, "af2 --multi: lane %zu exited %d - ending every lane\n", g + 1, codes[g]); lfExit(codes[g]); }
     });
   for (auto& t : threads) t.join();
   for (int c : codes) if (c) finish(c);

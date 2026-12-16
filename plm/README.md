@@ -42,7 +42,7 @@ Records stay in file order and run one at a time. Capture overhead can outweigh 
 Check eager parity with `python plm/test_replay.py /path/to/esmc_300m`.
 
 `--layer=K` picks the state after K blocks: 0 the embedding, the last (the default) after the final LayerNorm, a
-negative K counted back from it (`-1` the last, `-2` the last block's before the LayerNorm). The intermediate states
+negative K counted back from it (`-1` the last, `-2` the state after all but one block, i.e. the last block's input). The intermediate states
 are the raw residual stream, numbered as the `esm` package's `hidden_states[K]` and Hugging Face's for ESM2. No block
 past K is run: 200 chains of 100-600 residues on an A100 take 4.9 s at `esmc-6b --layer=18` against 14.9 s at the
 last, and 5.9 s against 10.2 s for `esm2-3b` (weight loading included). On ESM-C 600M's float32 weights every layer

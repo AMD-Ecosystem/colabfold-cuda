@@ -144,13 +144,14 @@ static int foldInput(const Opts& o, bool warm) {
   int T = (int)M.meta("meta/tokens");
   buildBonds(T);
   // (af3-any-model's ESM-C blob carries no header: its shapes say the tower - 80 blocks of 2560, heads of 64)
+  // (through towerKey: a float32 export names the same tower c/blocks/<k>/...)
   int blobLayers = 0;
-  while (M.has("c/esmc/blocks/qkv/" + std::to_string(blobLayers) + "/weights")) ++blobLayers;
+  while (M.has(towerKey("blocks/" + std::to_string(blobLayers) + "/qkv/weights"))) ++blobLayers;
   // the residual scale is the architecture's, sqrt(layers / 36) (esm's EsmcTransformerStack; biohub's 300M runs
   // 0.912871): derived, not read - tools/export_esmc_model.py wrote 1.0 for every tower and the published 300M bundle
   // carries it (its language-model pair 8.1e-3 from biohub's with 1.0, 2.2e-3 derived, on Metal: metal/README.md)
   const int layers = blobLayers;
-  const int width = (int)dimOf("c/esmc/embed/weights", 1);
+  const int width = (int)dimOf(towerKey("embed/weights"), 1);
   Esmc e{(int)M.meta("meta/lm_rows"), width, width / 64, (int)dimOf(towerKey("blocks/0/fc2/weights"), 0),
          layers, (int)M.meta("meta/pairChannels"), (float)sqrt(layers / 36.0)};
   say("ESMFold2: %d tokens, %d atoms, %d tower rows\n", T, (int)M.meta("meta/atoms"), e.rows);
@@ -241,6 +242,10 @@ static int foldInput(const Opts& o, bool warm) {
   }
   if (o.savePlm && !warm && !e.rows) { fprintf(stderr, "no protein chain to export\n"); return 1; }
   const int* ids = Idev("lm/ids");
+  if (!warm && opts.lmMask > 0 && !e.rows) {
+    fprintf(stderr, "--lm-mask-rate masks the language model's rows, and this input has none (no protein chain)\n");
+    return 1;
+  }
   if (!warm && opts.lmMask > 0 && e.rows) {
     int* masked = scratch<int>("shim.masked", e.rows);
     maskLmK<<<blocks(e.rows), 256, 0, STREAM>>>(ids, masked, e.rows, opts.lmMask, seed);
@@ -636,6 +641,11 @@ static int foldMain(int argc, char** argv) {
   }
   if (saveEmbeddings && (mg::WORLD > 1 || !serveDir.empty() || !FRAMES_DIR.empty() || !oracle.empty() || out == "/dev/null")) {
     fprintf(stderr, "embedding export requires one local job with fixed passes and an output prefix\n");
+    return 1;
+  }
+  if (embeddingsOnly && (options.distogram || options.distogramProbs || options.scores || savePlm)) {   // (it stops at the trunk)
+    fprintf(stderr, "--embeddings-only stops before the distogram and the confidence head: no --distogram-logits, "
+                    "--save-distogram, --confidence-arrays or --save-plm-embeddings\n");
     return 1;
   }
   if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
