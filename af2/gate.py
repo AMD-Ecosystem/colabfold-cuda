@@ -52,7 +52,7 @@ else:   # (this card's own baseline, else the A100's: gate_baseline.py cuda_base
 SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE"
 # RMSD may move 0.05 A or 1% of itself, whichever is more: the no-template arms are unfolded answers
 # (17-22 A), whose RMSD swings a twentieth of an angstrom with an f16 path's rounding; pLDDT 0.5 points
-TOL_RMSD, TOL_RMSD_REL, TOL_PLDDT = 0.05, 0.01, 0.5
+TOL_RMSD, TOL_RMSD_REL, TOL_PLDDT, TOL_PTM = 0.05, 0.01, 0.5, 0.01
 # (atoms, the Evoformer's pair after the stack, its pair after block 0), relRMS against the reference after one
 # pass. Block 0 is the seam a kernel change reaches before 47 more blocks can amplify it, so it is held to the same
 # bound on every input. Measured on an A100 (2026-11-16): float32 atoms 3e-7..2e-5, pair 2.6e-7..1.2e-5 (the
@@ -121,9 +121,11 @@ def run_fold(name, inputs, ref):
     p = subprocess.run([os.path.join(REPO, "cf-af2"), f"--out={pdb}", *inputs], capture_output=True, text=True)
     text = p.stdout + p.stderr
     # the FINAL line (each pass prints its own "  pass k/n: mean pLDDT ..." first, and the first of those is not the fold)
-    m = re.search(r"^mean pLDDT ([\d.]+)\s+pTM ([\d.nan]+)", text, re.M)
+    m = re.search(r"^mean pLDDT ([\d.]+)\s+pTM (\S+)", text, re.M)
     if p.returncode or not m or not os.path.exists(pdb):
         return {"error": text.strip().splitlines()[-1] if text.strip() else f"exit {p.returncode}"}
+    if not re.fullmatch(r"\d+(?:\.\d+)?", m.group(2)):
+        return {"error": f"invalid pTM {m.group(2)}"}
     s = subprocess.run([sys.executable, os.path.join(REPO, "af3", "score.py"), pdb, *ref],
                        capture_output=True, text=True)
     r = re.search(r"CA RMSD ([\d.]+) A", s.stdout)
@@ -178,6 +180,8 @@ def main():
             elif want and not write:
                 ok = abs(got["plddt"] - want["plddt"]) <= TOL_PLDDT and got["rmsd"] is not None \
                     and abs(got["rmsd"] - want["rmsd"]) <= max(TOL_RMSD, (0.1 if METAL and want["plddt"] < 50 else TOL_RMSD_REL) * want["rmsd"])
+                # Compare the absolute pTM change at the four decimals printed by the binary.
+                ok = ok and round(abs(float(got["ptm"]) - float(want["ptm"])), 4) <= TOL_PTM
                 verdict = ("ok" if ok else "MOVED") + f" (baseline {json.dumps(want)})"
                 failed += not ok
             if write and "error" not in got:
