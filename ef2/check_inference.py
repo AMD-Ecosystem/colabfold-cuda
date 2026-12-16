@@ -33,7 +33,7 @@ def arrays(work, gpus):
     run(work, *args, "--out=plain/export.cif")
     assert not list(work.rglob("*.npy"))
     frames = ["--frames=frames"] if gpus == 1 else []
-    run(work, *args, *EXPORT, "--lm-mask-pct=0", *frames, "--out=export.cif")
+    run(work, *args, *EXPORT, "--lm-mask-rate=0", *frames, "--out=export.cif")
     for suffix in (".cif", "_confidences.json", "_summary_confidences.json"):
         assert (work / ("plain/export" + suffix)).read_bytes() == (work / ("export" + suffix)).read_bytes(), suffix
     n = len(SEQ)
@@ -73,7 +73,7 @@ def resident(work, model="ef2-fast-600m", inputs=(INPUT,), controls=()):
     features, _ = split(inputs)
     feat = [str(ROOT / "cpp/featurise/ef2-featurise"), "{dir}", f"--fold-bundle={trunk}", *features]
     cases = []
-    for name, extra in [("base", []), ("masked", ["--lm-mask-pct=0.5", *controls, *EXPORT])]:
+    for name, extra in [("base", []), ("masked", ["--lm-mask-rate=0.5", *controls, *EXPORT])]:
         out = work / (name + ".pdb")
         run(work, f"--model={model}", *inputs, *FLAGS, *extra, f"--out={out}")
         cases.append((name, feat, FLAGS + extra, str(out)))
@@ -106,8 +106,8 @@ def full(work, gpus):
     for name, extra in [("default", []), ("explicit", ["--lm-dropout=0.3", "--msa-max-depth=1024",
                                                        "--msa-column-mask-rate=0.1"]),
                         ("depth", ["--msa-max-depth=2"]), ("columns", ["--msa-column-mask-rate=1"]),
-                        ("dropout", ["--lm-dropout=0"]), ("mask", ["--lm-mask-pct=1"]),
-                        ("drop_all", ["--lm-dropout=1"]), ("both", ["--lm-dropout=1", "--lm-mask-pct=1"])]:
+                        ("dropout", ["--lm-dropout=0"]), ("mask", ["--lm-mask-rate=1"]),
+                        ("drop_all", ["--lm-dropout=1"]), ("both", ["--lm-dropout=1", "--lm-mask-rate=1"])]:
         run(work, *args, *extra, f"--out={name}.pdb")
         data = np.load(work / f"{name}_distogram_logits.npy")
         assert data.shape == (len(SEQ), len(SEQ), 64) and np.isfinite(data).all()
@@ -141,8 +141,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with TemporaryDirectory() as tmp:
         work = Path(tmp)
-        for flag in ("--lm-mask-pct=nan", "--lm-dropout=-1", "--msa-column-mask-rate=1.1",
-                     "--lm-mask-pct=0.1x", "--msa-max-depth=0", "--msa-max-depth=3.5", "--msa-max-depth=9999999999"):
+        for flag in ("--lm-mask-rate=nan", "--lm-dropout=-1", "--msa-column-mask-rate=1.1",
+                     "--lm-mask-rate=0.1x", "--msa-max-depth=0", "--msa-max-depth=3.5", "--msa-max-depth=9999999999"):
             run(work, "-", flag, error=flag.split("=")[0] + " requires")
         run(work, INPUT, "--msa-max-depth=2", error="MSA encoder")
         run(work, INPUT, "--lm-dropout=0", error="released model")

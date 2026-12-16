@@ -31,7 +31,7 @@ struct InferenceOptions {
       fprintf(stderr, "--msa-max-depth requires a positive integer\n");
       return -1;
     }
-    double* rate = key == "--lm-mask-pct" ? &lmMask : key == "--lm-dropout" ? &lmDropout :
+    double* rate = key == "--lm-mask-rate" ? &lmMask : key == "--lm-dropout" ? &lmDropout :
                    key == "--msa-column-mask-rate" ? &msaMask : nullptr;
     if (!rate) return 0;
     char* end = nullptr;
@@ -48,7 +48,7 @@ struct InferenceOptions {
 
 inline void inferenceHelp() {
   printf("\nESMFold2 inference options:\n"
-         "  --lm-mask-pct=P          mask residue tokens before ESM-C (default 0)\n"
+         "  --lm-mask-rate=P         mask residue tokens before ESM-C (default 0)\n"
          "  --lm-dropout=P           pair dropout per pass (released models, default 0.3)\n"
          "  --msa-max-depth=N        rows drawn per pass including the query (full models)\n"
          "  --msa-column-mask-rate=P column mask probability (full models)\n"

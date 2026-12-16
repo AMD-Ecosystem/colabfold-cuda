@@ -133,13 +133,13 @@ The draw and output flags work for a single fold on one GPU or across `--gpus=N`
 On one GPU, a resident server accepts them per request. For `--batch`, set them on
 the command line for the entire batch.
 
-The draws use the fold's `--seed`. Probabilities range from 0 to 1, so `--lm-mask-pct=0.1`
+The draws use the fold's `--seed`. Probabilities range from 0 to 1, so `--lm-mask-rate=0.1`
 masks each residue with a 10% probability. An `--oracle` check fixes the draws and
 still accepts the output flags.
 
 | flag | default | effect |
 |---|---|---|
-| `--lm-mask-pct=P` | 0 | Mask each residue with probability P once before ESM-C. Chain boundaries stay intact. |
+| `--lm-mask-rate=P` | 0 | Mask each residue with probability P once before ESM-C. Chain boundaries stay intact. |
 | `--lm-dropout=P` | 0.3 | Drop elements of the language model pair representation independently each pass on released 6B models. |
 | `--msa-max-depth=N` | checkpoint (1024) | Draw up to N alignment rows per pass, including the query. N must be positive. This applies after the featuriser's `--max-msa` limit. |
 | `--msa-column-mask-rate=P` | checkpoint (0.1) | Mask non-query rows in selected columns. The same columns are masked across passes. |
