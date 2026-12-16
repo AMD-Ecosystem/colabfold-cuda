@@ -166,8 +166,8 @@ structural stage. Writing them wants the reference's dumps and float32 weights, 
 `cuda/af3/export-model.mjs --oracle`) and not published.
 
 🔴 **NO MAP FILE: THE WEIGHTS ARE WALKED FROM THE BUNDLE** (cpp/featurise/af3_weights.h, the port of
-shared/af3/weights/weights.js and diffusion-weights.js, with the dialect table generated from
-shared/af3/dialect.js by tools/gen-native-featuriser-tables.mjs). `--family=<m>` names the dialect; the
+shared/af3/weights/weights.js and diffusion-weights.js, with the dialect table, cpp/featurise/dialects.inc, kept in
+colabfold-cpp and held to af3-any-model's model_config.py by featurise/check_dialects.py). `--family=<m>` names the dialect; the
 walk reads the bundle's tensor names and shapes and says which slice of which tensor each native weight
 is - zeros, ones, or a per-block LayerNorm scale folded into its projection as the page's loader folds
 it - so a re-exported bundle needs nothing regenerated. It replaced `af3/maps/*.map`, which a
