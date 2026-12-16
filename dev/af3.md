@@ -156,7 +156,7 @@ its sequence 1.0 s, 5CAJ with its alignment 1.7 s. By hand:
 ```
 bash build.sh af3                       # cf-af3, the featuriser linked in (cpp/featurise/standalone.o)
 cpp/featurise/af3-featurise in --no-weights --family=af3 --job=<job.json>   # or --sequence=<SEQ> [--a3m=...]
-./cf-af3 in --bundle=<weights dir>/af3am-af3 --family=af3 --fold --out=fold.pdb      # --exact: the float32 path
+./cf-af3 in --weights=<weights dir>/af3am-af3 --family=af3 --fold --out=fold.pdb      # --exact: the float32 path
 python3 af3/score.py fold.pdb fixtures/5caj-crystal.pdb A
 ```
 
@@ -194,7 +194,7 @@ SEP 0.074 / 0.108).
 
 **Chai-1** (`--family=chai1`) folds through the same binary on af3-any-model's conventions (the
 `chai*` flags in shared/af3/dialect.js), and takes two things nobody else does: ESM2 3B's embeddings,
-computed in the fold from af3-any-model's `lm/esm2.bin.zst` (`--esm-bundle=<its directory>`, within
+computed in the fold from af3-any-model's `lm/esm2.bin.zst` (`--esm-weights=<its directory>`, within
 1.0e-2 of the float32 model, its int8 codes resident), and chai-lab's structure token-pair weights,
 which af3-any-model's converter drops and its chai1 blobs now carry (dev/tools/export_chai1_structure_pair.py
 reads them out of chai-lab, dev/tools/add_chai1_structure_to_blob.py adds them). Against af3-any-model at f32, every trunk seam
@@ -592,7 +592,7 @@ af3-6mrr 0.515 A / 87.57 where int5 gives 0.550 / 87.39; the kitchen sink 79.04 
 
 ## Other AF3-lineage models
 
-`--model=<name>` on `fold` (or `--bundle=` on the exporter, `--oracle-model=<name>` for its own
+`--model=<name>` on `fold` (or `--bundle=` on the JavaScript exporter, `--oracle-model=<name>` for its own
 oracles) folds the other checkpoints the page offers, through the same dialect flags:
 
 | model | against its own af3-any-model oracles | 6MRR from its sequence | 5CAJ + its crystal |

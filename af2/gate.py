@@ -231,13 +231,13 @@ def served_arm():
     problems = []
     for model, cases in by_model.items():
         dirs = weights(model)
-        server = [os.path.join(REPO, "cf-af2"), "-", f"--bundle={dirs[0]}", "--fast", "--warm=64,8,8,0"]
+        server = [os.path.join(REPO, "cf-af2"), "-", f"--weights={dirs[0]}", "--fast", "--warm=64,8,8,0"]
         jobs = []
         for name, inputs in cases:
             featurise, fold = split(inputs)
             # (--recycles both reads; --seed is the alignment's, the featuriser's alone: standalone.cpp's af2)
             jobs.append((name, [os.path.join(REPO, "cpp", "featurise", "af2-featurise"), "{dir}",
-                                f"--bundle={dirs[0]}", *featurise],
+                                f"--weights={dirs[0]}", *featurise],
                          [f for f in fold if not f.startswith("--seed=")], os.path.join(TMP, name + ".pdb")))
         print(f"served on one {model} server:", flush=True)
         problems += served("af2", server, jobs, TMP)

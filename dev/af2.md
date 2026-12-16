@@ -59,7 +59,7 @@ api.colabfold.com, so it is a flag, never a default.
 🔴 **Since 2026-12-16 `./cf-af2` reads only af3-any-model's `alphafold2/<model>.bin.zst` - DeepMind's ten checkpoints as
 published, every model whole - through the same weight walk; the page bundles and `--delta` below are gone.** The record:
 `--model` was `model_1_ptm` (default) or `model_1_multimer_v3`, the two the page publishes whole
-(models 2-5 are published as int3 deltas on them: `af2 --bundle=../../model --delta=../../model-mono-3-delta
+(models 2-5 are published as int3 deltas on them: `af2 --weights=../../model --delta=../../model-mono-3-delta
 ` read one as the page does, bit-exact against shared/bundles/delta-tensor-store.js), and `./cf-af2` folded with the page's own weights: the int5 bundle (`model/`, `model-multimer/`, fetched
 once by `cpp/featurise/fetch-weights`), read as it is - its codes decoded on the device - through a
 WEIGHT WALK (cpp/featurise/af2_weights.h): the bundle's manifest names every tensor by its AlphaFold

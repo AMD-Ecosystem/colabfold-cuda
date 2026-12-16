@@ -156,13 +156,13 @@ def served_arm():
     sys.path.insert(0, os.path.dirname(HERE))
     from served import served, split, weights
     trunk, tower = weights("ef2-fast-600m")
-    server = [os.path.join(REPO, "cf-ef2"), "-", f"--fold-bundle={trunk}", f"--esmc-bundle={tower}", "--fast",
+    server = [os.path.join(REPO, "cf-ef2"), "-", f"--weights={trunk}", f"--esmc-weights={tower}", "--fast",
               "--warm=96,800"]
     jobs = []
     for case in fold_cases():
         name, inputs = case[0], case[1]
         featurise, fold = split(inputs)
-        jobs.append((name, [os.path.join(REPO, "cpp", "featurise", "ef2-featurise"), "{dir}", f"--fold-bundle={trunk}",
+        jobs.append((name, [os.path.join(REPO, "cpp", "featurise", "ef2-featurise"), "{dir}", f"--weights={trunk}",
                             *featurise], fold, os.path.join(TMP, name + ".pdb")))
     print("served on one ef2-fast-600m server:", flush=True)
     problems = served("ef2", server, jobs, TMP)

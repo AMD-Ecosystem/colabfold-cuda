@@ -167,7 +167,7 @@ rest of upstream's batch invariants.
 | `--seed=N` | 0 | the job's seed, for the featuriser and the sampler alike |
 | `--metrics=<file.json>` | | upstream's design metrics and pre-oracle filters, one file per design |
 | `--refold[=af3\|af2]` | `af3` | with `--metrics=`: refold each design that passes the filters |
-| `--int8=<dir>` | fetched | af3-any-model's `rfd4p*.bin.zst` and `config.json`, read from this directory |
+| `--weights=<dir>` | fetched | af3-any-model's `rfd4p*.bin.zst` and `config.json`, read from this directory |
 | `--weights=<dir>` | | float32 weights exported from NVIDIA's checkpoint, instead |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
 | `--config=<config.json>` | the one beside the weights | the checkpoint's `config.json` |
@@ -182,7 +182,7 @@ rest of upstream's batch invariants.
 | `--no-fp8` | on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them |
 | `--mem` | print the device memory in use at each phase, and the largest scratch buffers |
 
-`./cf-rfd4p <input dir> (--int8=<dir> | --weights=<dir>) ...` designs from an already featurised directory, and
+`./cf-rfd4p <input dir> (--weights=<dir> | --weights=<dir>) ...` designs from an already featurised directory, and
 `--oracle=`, `--gen-oracle=`, `--enc-oracle=` and `--dump-sample=` compare the port with its references stage by
 stage. Those are development arms, described in [`dev/rfd4p.md`](../dev/rfd4p.md).
 
@@ -213,7 +213,7 @@ The port reads NVIDIA's checkpoint as [af3-any-model](https://huggingface.co/sok
 publishes it: the state dict as records with the checkpoint's own `config.json`, int8 by default (361 MB against the
 float32 file's 1.5 GB; the matrices coded per channel and block, decoded on the device, the rest float16; relative
 RMS 5.4e-3 over the model). A design from it is a different sample from the float32 checkpoint's at the same seed,
-not a worse one. `--int8=<dir>` reads such a directory (`rfd4p.bin.zst`, the float32 file, works too), and
+not a worse one. `--weights=<dir>` reads such a directory (`rfd4p.bin.zst`, the float32 file, works too), and
 `--weights=<dir>` float32 weights exported from NVIDIA's checkpoint.
 
 ## Accuracy
@@ -260,7 +260,7 @@ on a short job. The A100 row was measured on 2026-11-30; the RTX PRO 6000 and L4
 ## Checking it
 
 ```
-python3 rfd4p/gate.py [--only=<case or arm>] [--int8=<weights dir>] [--tmp=<dir>] [--write]
+python3 rfd4p/gate.py [--only=<case or arm>] [--weights=<weights dir>] [--tmp=<dir>] [--write]
 ```
 
 Forty jobs through `./cf-rfd4p --job` from af3-any-model's int8 weights alone: the converged designs (each a chain,

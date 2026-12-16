@@ -11,7 +11,7 @@
 struct InferenceOptions {
   double lmMask = 0, lmDropout = -1, msaMask = -1;
   int msaDepth = 0;
-  bool distogram = false, scores = false;
+  bool distogram = false, distogramProbs = false, scores = false;
 
   bool overrides() const {
     return lmMask > 0 || lmDropout >= 0 || msaMask >= 0 || msaDepth;
@@ -20,6 +20,8 @@ struct InferenceOptions {
   // Same convention as samplerFlag: consumed, unknown, invalid.
   int flag(const std::string& arg) {
     if (arg == "--distogram-logits") { distogram = true; return 1; }
+    // (AlphaFold 3's flag, which every port takes: the head's probabilities as <stem>_distogram.npy)
+    if (arg == "--save-distogram") { distogramProbs = true; return 1; }
     if (arg == "--confidence-arrays") { scores = true; return 1; }
     const auto eq = arg.find('=');
     const std::string key = arg.substr(0, eq);
@@ -53,5 +55,7 @@ inline void inferenceHelp() {
          "  --msa-max-depth=N        rows drawn per pass including the query (full models)\n"
          "  --msa-column-mask-rate=P column mask probability (full models)\n"
          "  --distogram-logits       also save raw pair logits as _distogram_logits.npy\n"
+         "  --save-distogram         also save the pair probabilities (softmax over the bins) as _distogram.npy, float32,\n"
+         "                           as cf-af3 and cf-af2 write it\n"
          "  --confidence-arrays      also save pLDDT, PAE, pTM, ipTM and directional chain scores as .npy\n");
 }

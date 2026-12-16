@@ -45,7 +45,7 @@ last, and 5.9 s against 10.2 s for `esm2-3b` (weight loading included). On ESM-C
 matches `esm`'s `hidden_states[K]` to 1.4e-6; ESM2's intermediate layers are not checked against a reference.
 
 Weights are af3-any-model's int8 towers, fetched into `~/.cache/localfold` or `--weights-dir=DIR`, or loaded
-directly with `--bundle=DIR`. The ESM-C models are the ones ESMFold2 reads: at 300M and 600M biohub's
+directly with `--weights=DIR`. The ESM-C models are the ones ESMFold2 reads: at 300M and 600M biohub's
 `ESMC-300M-1500000` and `ESMC-600M-1500000`, not the public `ESMC-300M`/`ESMC-600M`. Against the float32 models on
 6MRR, the int8 300M and 600M final states are 1.6e-2 relative RMS (per-residue cosine 0.9998 or better) and ESM2
 3B's 1.0e-2 ([dev/af3.md](../dev/af3.md), Chai-1); the 6B is not measured. The folds read the same files, so a
@@ -54,7 +54,7 @@ fold's `--save-plm-embeddings` is `cf-plm`'s output.
 On a card with FP8 (compute capability 8.9 and up: L4, RTX, Hopper, Blackwell) the default `--fast` runs ESM-C's
 int8 weights as e4m3 when there is room for the copy, as the folds do - a further approximation, not measured
 against the float models; `--no-fp8` or `--exact` keeps the int8 path. On a card without FP8 (A100, T4) the three
-modes are identical on int8 weights, and `--exact` chooses float32 arithmetic only with a float `--bundle`. ESM2
+modes are identical on int8 weights, and `--exact` chooses float32 arithmetic only with a float `--weights`. ESM2
 has no FP8 form and runs the same in every mode.
 
 ## During folding

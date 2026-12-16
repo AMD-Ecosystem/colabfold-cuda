@@ -24,7 +24,7 @@ def main():
             source = "--sequence=" + json.loads(fixture.read_text())["sequences"][0]["protein"]["sequence"]
         subprocess.run([root / "cpp/featurise/af3-featurise", "features", "--no-weights", family, source],
                        cwd=work, check=True)
-        base = [root / "cf-af3", "features", f"--bundle={args.bundle.resolve()}",
+        base = [root / "cf-af3", "features", f"--weights={args.bundle.resolve()}",
                 family, "--exact" if args.exact else "--fast", "--no-fp8", "--recycles=1", "--steps=2", "--seed=1"]
         for name, flag in [("full", "--save-embeddings"), ("only", "--embeddings-only")]:
             subprocess.run([*base, flag, f"--out={name}.pdb"], cwd=work, check=True)

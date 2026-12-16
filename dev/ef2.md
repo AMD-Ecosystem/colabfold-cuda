@@ -26,7 +26,7 @@ ligands, SMILES and modified residues included - writing the same files byte for
 Beside it every fold writes AlphaFold 3's `<stem>_confidences.json` (the expected PAE, `token_plddts`,
 the token layout) and `<stem>_summary_confidences.json` (pTM, ipTM, mean pLDDT), as af3 does -
 what the CUDA backend (python/localfold/worker.py) hands the page. The 300M checkpoint folds through the
-same binary (`--fold-bundle=<af3am-esmfold2_lm300m> --esmc-bundle=<af3am-esmc_300m>`; `./cf-ef2
+same binary (`--weights=<af3am-esmfold2_lm300m> --esmc-weights=<af3am-esmc_300m>`; `./cf-ef2
 --out=x.pdb --model=ef2-fast-300m --job=<job.json>`).
 
 ## From the guide

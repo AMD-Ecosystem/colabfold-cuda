@@ -89,6 +89,7 @@ Monomer models 3–5 have no template embedder and refuse template inputs.
 |---|---|---|
 | `--out=<path>` | `fold.pdb` | the structure; the other outputs are named after it |
 | `--save-embeddings`, `--embeddings-only` | | save the [embeddings](#output) with the fold or stop after the trunk (fixed recycles, without frames, server or oracle) |
+| `--save-distogram` | | also write the distogram head's probabilities (see [Output](#output)), as AlphaFold 3's flag of the same name |
 | `--recycles=N` | 3 | N+1 passes through the network |
 | `--tolerance=<A>` | off | stop early once a pass moves the structure less than this (ColabFold's rule, from the second pass on) |
 | `--defaults` | | ColabFold 1.6.3's own settings for the model where the command sets none (`cpp/featurise/run_defaults.h`, from AlphaFold's `config.py`): monomer models 3 recycles, no early stop, 512 MSA rows and 5,120 extra (models 1, 3, 4) or 1,024 (2, 5); multimer v3 models 20 recycles, stopping at 0.5 A, 508 rows and 2,048 extra (models 1-3) or 1,152 (4, 5). ColabFold folds all five models and ranks them; this folds the one `--model` names. With a template ColabFold takes models 1 and 2 to 508 rows, which this does not |
@@ -115,6 +116,7 @@ For `--out=fold.pdb`:
 | `fold_confidences.json` | per-atom pLDDT, the PAE matrix, contact probabilities (monomer models only), token chain/residue ids - AlphaFold 3's layout, so the same viewers read it |
 | `fold_summary_confidences.json` | pTM, ipTM (complexes), mean pLDDT |
 | `fold_single_embeddings.npy`, `fold_pair_embeddings.npy` | final Evoformer single (L, 384) and pair (L, L, 128) in FP32 |
+| `fold_distogram.npy` | `--save-distogram`: (L, L, 64), the distogram head's probabilities |
 | `fold.a3m` | the searched alignment (`--search`) |
 | `fold_relaxed.pdb` | (`--relax`) the relaxed structure, hydrogens included, B-factors the residue's pLDDT |
 
@@ -163,7 +165,7 @@ weights (the gate's cases and baseline):
 | 1BRS A:D with its crystal as a template | 0.32 Å | 94.7 |
 
 The int8 weights cost little against DeepMind's float32 ones: a fold from af3-any-model's float32 file
-(`--bundle=<dir>` holding `model_1_ptm.bin.zst`) is bit-identical to one from the `.npz` converted by the reference
+(`--weights=<dir>` holding `model_1_ptm.bin.zst`) is bit-identical to one from the `.npz` converted by the reference
 code, and int8 moves 6MRR's pLDDT from 85.25 to 85.44. This port and ColabFold fold 6MRR and 5CAJ to within 0.02 Å of each other against
 the crystal.
 

@@ -41,7 +41,7 @@ More examples:
 |---|---|---:|
 | `ef2-fast-600m` (default) | biohub's experimental ESMFold2 on ESM-C 600M, with Synthyra's confidence head | 172 MB + 519 MB (ESM-C) |
 | `ef2-fast-300m` | its 300M sibling | 172 MB + 302 MB |
-| `ef2-fast`, `ef2` | biohub's two released checkpoints (ESMFold2-Fast and ESMFold2) on ESM-C 6B (below) | 698 MB / 868 MB + 5.5 GB (ESM-C 6B) |
+| `ef2-fast`, `ef2` | biohub's two released checkpoints (ESMFold2-Fast and ESMFold2) on ESM-C 6B (below) | 181 MB / 225 MB + 5.5 GB (ESM-C 6B) |
 | `ef2.1-fast`, `ef2.1` | their 2.1 releases, with a retrained confidence head (below) | the same |
 
 ### The released models: ESMFold2-Fast and ESMFold2
@@ -171,6 +171,7 @@ T counts tokens and K counts chains in the same order as the summary JSON (ascen
 | flag | additional files for `fold.cif` or `fold.pdb` |
 |---|---|
 | `--distogram-logits` | `fold_distogram_logits.npy` (T, T, bins), before softmax. The released models use 64 bins and the 300M and 600M models use 128. |
+| `--save-distogram` | `fold_distogram.npy` (T, T, bins), the softmax over the bins - the file `cf-af3` and `cf-af2` write under the same flag. |
 | `--confidence-arrays` | `fold_plddt.npy` (T,) on the 0–1 scale, `fold_pae.npy` (T, T) in Å, scalar `fold_ptm.npy` and `fold_iptm.npy` (0 for a single chain), and `fold_pair_chains_iptm.npy` (K, K). |
 
 The directional score `pair_chains_iptm[c, a]` takes the mean TM term over tokens of chain c,
@@ -194,8 +195,10 @@ Each file appears complete, so a viewer can poll the directory.
 
 The weights carry their authors' licences; check them before use beyond research.
 
-All of them are af3-any-model's files, read as published: the two fast models as int8
-(`esmfold2/esmfold2_lm600m.int8.bin.zst` and `lm/esmc_600m.bin.zst`; 300M likewise), downloaded once into
+All of them are af3-any-model's files, read as published, every trunk and tower as int8
+(`esmfold2/esmfold2_lm600m.int8.bin.zst` and `lm/esmc_600m.bin.zst` for the default; the released models'
+`esmfold2/esmfold2.int8.bin.zst` and `esmfold2_fast.int8.bin.zst` since 2026-12-16, where they were float32 - on the
+gate's four cases the int8 trunks fold within 0.011 Å CA RMSD and 0.41 pLDDT of the float32 ones), downloaded once into
 `af3am-<name>/` in `~/.cache/localfold`, or in the directory `--weights-dir=<dir>` names.
 `cpp/featurise/fetch-weights ef2-fast-600m` downloads them without folding (it takes `--weights-dir` too).
 

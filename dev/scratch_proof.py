@@ -90,10 +90,10 @@ def served_run(mode, run, model, order, tag):
     for name, inputs in {n: i for n, i in order}.items():
         featurise, _ = split(inputs)
         p = subprocess.run([os.path.join(REPO, "cpp", "featurise", "af2-featurise"), os.path.join(root, name),
-                            f"--bundle={dirs[0]}", *featurise], cwd=REPO, capture_output=True, text=True)
+                            f"--weights={dirs[0]}", *featurise], cwd=REPO, capture_output=True, text=True)
         if p.returncode:
             return None, f"featurising {name}: {(p.stdout + p.stderr)[-300:]}"
-    server = [binary(mode), "-", f"--bundle={dirs[0]}", "--fast",
+    server = [binary(mode), "-", f"--weights={dirs[0]}", "--fast",
               "--warm=64,8,8,0", f"--serve={jobs}"]
     log = open(os.path.join(root, "server.log"), "w")
     proc = subprocess.Popen(server, cwd=REPO, stdout=log, stderr=subprocess.STDOUT)

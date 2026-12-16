@@ -33,7 +33,7 @@ work here and the traps that cost time more than once.
 
 `python3 <port>/gate.py` for af3, af2, ef2 and bioemu2: every case against its crystal and this A100's baseline,
 and every case again on one resident server (`served`). `python3 rfd4p/gate.py`: forty RFD4-Proteina jobs from the
-published int8 bundle (`--int8=`, else `~/.cache/localfold/model-rfd4p-int8`), each a chain that keeps its motif and
+published int8 bundle (`--weights=`, else `~/.cache/localfold/model-rfd4p-int8`), each a chain that keeps its motif and
 holds its signature, and twenty-three refusals. `bash grad/run_gates.sh` for training (hours).
 `--write` re-records a baseline after a deliberate change - only then.
 

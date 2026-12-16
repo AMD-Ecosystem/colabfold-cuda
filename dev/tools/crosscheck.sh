@@ -36,7 +36,7 @@ FX="$repo/fixtures"; S5=$(seqof "$FX/5caj-crystal.pdb" A); SA=$(seqof "$FX/1brs-
 in="$out/inputs"; mkdir -p "$in"
 
 mapfile -t ED < <(wdir ef2-fast-600m)
-EF=(--fold-bundle="${ED[0]}" --esmc-bundle="${ED[1]}")
+EF=(--weights="${ED[0]}" --esmc-weights="${ED[1]}")
 if [ ${#ED[@]} -eq 2 ]; then
   build ef2
   ex() { local d="$in/ef2-$1"; shift; [ -f "$d/model.idx" ] || "$F/ef2-featurise" "$d" "$@" > /dev/null; }
@@ -46,7 +46,7 @@ if [ ${#ED[@]} -eq 2 ]; then
   run ef2-6mrr-f32 "$N/cf-ef2" "$in/ef2-6mrr" "${EF[@]}" --out="$out/ef2-6mrr-f32.pdb"
 fi
 AD=$(wdir af3)                                       # (DeepMind's terms: fetched only once accepted)
-AW=(--bundle="$AD" --family=af3)
+AW=(--weights="$AD" --family=af3)
 if [ -n "$AD" ]; then
   build af3
   ex3() { local d="$in/af3-$1"; shift; [ -f "$d/model.idx" ] || "$F/af3-featurise" "$d" --no-weights --family=af3 "$@" > /dev/null; }
@@ -56,11 +56,11 @@ if [ -n "$AD" ]; then
   run af3-6mrr-f32 "$N/cf-af3" "$in/af3-6mrr" "${AW[@]}" --fold --steps=20 --out="$out/af3-6mrr-f32.pdb"
 fi
 D1=$(wdir model_1_ptm); DM=$(wdir model_1_multimer_v3)
-M1=(--bundle="$D1")
-MM=(--bundle="$DM")
+M1=(--weights="$D1")
+MM=(--weights="$DM")
 if [ -n "$D1" ]; then
   build af2
-  ex2() { local d="$in/af2-$1" b="$2"; shift 2; [ -f "$d/model.idx" ] || "$F/af2-featurise" "$d" --bundle="$b" "$@" > /dev/null; }
+  ex2() { local d="$in/af2-$1" b="$2"; shift 2; [ -f "$d/model.idx" ] || "$F/af2-featurise" "$d" --weights="$b" "$@" > /dev/null; }
   ex2 6mrr "$D1" --sequence=$S6; ex2 5caj-tmpl "$D1" --sequence=$S5 --template="$FX/5caj-crystal.pdb:A"
   run af2-6mrr "$N/cf-af2" "$in/af2-6mrr" "${M1[@]}" --fast --out="$out/af2-6mrr.pdb"
   run af2-5caj-tmpl "$N/cf-af2" "$in/af2-5caj-tmpl" "${M1[@]}" --fast --recycles=0 --out="$out/af2-5caj-tmpl.pdb"

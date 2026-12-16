@@ -1,6 +1,6 @@
 // AlphaFold 3 in CUDA - the driver.
 //
-//   af3 <data-dir> --bundle=<dir> --family=<model> [--exact] [--out=fold.pdb] ...
+//   af3 <data-dir> --weights=<dir> --family=<model> [--exact] [--out=fold.pdb] ...
 //
 // Reads <data-dir>/model.{idx,bin} (cpp/featurise/af3-featurise) and folds it: the fast path by default, --exact the
 // float32 one; a seam the input carries an oracle for is checked on the way.
@@ -116,7 +116,7 @@ static bool applyRunDefaults(const std::string& family, bool setR, bool setS, bo
 }
 
 static int foldMain(int argc, char** argv) {
-  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --bundle=<dir> --family=<model> [--exact] [--out=fold.pdb]\n"); return 1; }
+  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --weights=<dir> --family=<model> [--exact] [--out=fold.pdb]\n"); return 1; }
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
   // a fixed amount kept spare beside a whole form, not a fraction of the card (common.cuh, MEM_RESERVE)
@@ -176,9 +176,9 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--seed=", 7)) seed = strtoull(argv[i] + 7, nullptr, 10);
     else if (!strncmp(argv[i], "--seeds=", 8)) seedsArg = argv[i] + 8;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
-    else if (!strncmp(argv[i], "--bundle=", 9)) bundleDir = argv[i] + 9;       // a published bundle, read as it is,
+    else if (!strncmp(argv[i], "--weights=", 10)) bundleDir = argv[i] + 10;    // af3-any-model's checkpoint, read as it is,
     else if (!strncmp(argv[i], "--family=", 9)) family = argv[i] + 9;          // whose bundle it is: its weight walk and dialect
-    else if (!strncmp(argv[i], "--esm-bundle=", 13)) esmBundle = argv[i] + 13; // chai-1's ESM2 3B (af3-any-model's lm/esm2.bin.zst)
+    else if (!strncmp(argv[i], "--esm-weights=", 14)) esmBundle = argv[i] + 14; // chai-1's ESM2 3B (af3-any-model's lm/esm2.bin.zst)
     else if (!strncmp(argv[i], "--score-pdb=", 12)) return scorePdbMain(argv[i] + 12);
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;
     else if (!strcmp(argv[i], "--wait-input=0")) { waitInput = true; waitForever = true; }   // (standalone: its own featuriser)
@@ -216,7 +216,9 @@ static int foldMain(int argc, char** argv) {
   if (inputs.size() > 1 && outs.size() != inputs.size()) {
     fprintf(stderr, "%zu inputs and %zu --out paths: a batch names one output per input\n", inputs.size(), outs.size()); return 1;
   }
-  if (!bundleDir.empty() != !family.empty()) { fprintf(stderr, "--bundle and --family go together\n"); return 1; }
+  if (!bundleDir.empty() != !family.empty()) { fprintf(stderr, "--weights and --family go together\n"); return 1; }
+  for (const std::string& d : {bundleDir, esmBundle})
+    if (!d.empty() && lf::isFloat32ExportOrExit(d)) { fprintf(stderr, "%s is a float32 export: cf-af3 reads af3-any-model's checkpoint\n", d.c_str()); return 1; }
   // (af3-any-model's blobs carry no header naming their model: --family names the dialect, and the binaries and the
   // worker pass the family the blob belongs to)
   if (!bundleDir.empty())                           // the weights read as published, through the family's weight walk

@@ -2,7 +2,7 @@
 // trunk (AF3's pair track, minus its grid attention and single track), the distogram and the
 // diffusion sampler - each stage held to biohub's own forward on the same input (oracle.py).
 //
-//   ef2 <input dir> --fold-bundle=<dir> --esmc-bundle=<dir> [--out=fold.pdb]   (af3-any-model's esmfold2/<name> and
+//   ef2 <input dir> --weights=<dir> --esmc-weights=<dir> [--out=fold.pdb]   (af3-any-model's esmfold2/<name> and
 //                                                                              lm/esmc*.bin.zst, read as published)
 //   ef2 <input dir> --weights=<dir> [--oracle=<dir>] ...   (a float32 export in model.idx/model.bin, for the oracles)
 #include "../../cpp/featurise/standalone_api.h"
@@ -388,7 +388,7 @@ static int foldInput(const Opts& o, bool warm) {
   // --frames tapped to the page before the sampler runs, as the page shows its own
   std::vector<float> contacts;
   const bool haveBins = M.has("contact_bins");
-  if (!warm && (haveBins || opts.distogram)) {
+  if (!warm && (haveBins || opts.distogram || opts.distogramProbs)) {
     const int bins = (int)dimOf("f/distogram/weights", 1);
     if (haveBins && (int)M.meta("meta/contactBinsFor") != bins) {
       fprintf(stderr, "the input's contact bins were counted for a %d-bin distogram and this one has %d\n",
@@ -397,21 +397,36 @@ static int foldInput(const Opts& o, bool warm) {
     }
     size_t P = (size_t)T * T;
     // The projection already visits the pairs in order. On several GPUs rank 0 reads each share in turn.
-    std::string path;
-    FILE* logits = nullptr;
+    // --distogram-logits: the logits as <stem>_distogram_logits.npy; --save-distogram: their softmax over the bins as
+    // <stem>_distogram.npy (cf-af3's and cf-af2's file) - either or both, streamed a block of whole pairs at a time
+    std::string path, probsPath;
+    FILE* logits = nullptr; FILE* probFile = nullptr;
     std::vector<float> block;
     std::function<void(const float*, size_t)> save;
-    if (opts.distogram) {
-      path = confidenceStem(out) + "_distogram_logits.npy";
-      if (mg::RANK == 0) logits = openNpy(path, {(size_t)T, (size_t)T, (size_t)bins});
+    if (opts.distogram || opts.distogramProbs) {
+      if (opts.distogram) path = confidenceStem(out) + "_distogram_logits.npy";
+      if (opts.distogramProbs) probsPath = confidenceStem(out) + "_distogram.npy";
+      if (mg::RANK == 0 && opts.distogram) logits = openNpy(path, {(size_t)T, (size_t)T, (size_t)bins});
+      if (mg::RANK == 0 && opts.distogramProbs) probFile = openNpy(probsPath, {(size_t)T, (size_t)T, (size_t)bins});
       save = [&](const float* dg, size_t n) {
         CK(cudaStreamSynchronize(STREAM));
-        const size_t chunk = 2 << 20;     // at most 8 MiB on the host, even for a whole share
+        const size_t chunk = (((size_t)2 << 20) / bins) * bins;   // at most 8 MiB on the host, and whole pairs
         for (size_t i = 0; i < n * bins; i += chunk) {
           block.resize(std::min(chunk, n * bins - i));
           CK(cudaMemcpy(block.data(), dg + i, block.size() * sizeof(float), cudaMemcpyDefault));
-          if (fwrite(block.data(), sizeof(float), block.size(), logits) != block.size()) {
+          if (logits && fwrite(block.data(), sizeof(float), block.size(), logits) != block.size()) {
             fprintf(stderr, "cannot write %s\n", path.c_str()); lfExit(1);
+          }
+          if (probFile) {
+            for (size_t q = 0; q < block.size(); q += bins) {   // (as af3.cu's --save-distogram: max-shifted, double sum)
+              float* r = block.data() + q; float mx = r[0];
+              for (int b = 1; b < bins; ++b) mx = std::max(mx, r[b]);
+              double sum = 0; for (int b = 0; b < bins; ++b) { r[b] = std::exp(r[b] - mx); sum += r[b]; }
+              for (int b = 0; b < bins; ++b) r[b] = (float)(r[b] / sum);
+            }
+            if (fwrite(block.data(), sizeof(float), block.size(), probFile) != block.size()) {
+              fprintf(stderr, "cannot write %s\n", probsPath.c_str()); lfExit(1);
+            }
           }
         }
       };
@@ -453,6 +468,7 @@ static int foldInput(const Opts& o, bool warm) {
     if (probs) contacts = download(probs, P);
     }
     if (logits) closeNpy(logits, path);
+    if (probFile) closeNpy(probFile, probsPath);
     if (tight) releaseScratch();
   }
   if (check) {                                   // (nothing else reads the distogram)
@@ -589,10 +605,9 @@ static int foldMain(int argc, char** argv) {
     if (ex && fa) { fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1; }
     FAST = !ex; }
   for (int i = 2; i < argc; ++i) {
-    if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
-    else if (!strncmp(argv[i], "--fold-bundle=", 14)) foldBundle = argv[i] + 14;
+    if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;   // af3-any-model's esmfold2/, or a float32 export
     else if (!strcmp(argv[i], "--save-plm-embeddings")) savePlm = true;
-    else if (!strncmp(argv[i], "--esmc-bundle=", 14)) esmcBundle = argv[i] + 14;
+    else if (!strncmp(argv[i], "--esmc-weights=", 15)) esmcBundle = argv[i] + 15;   // ...and its ESM-C tower
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
     else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
     else if (!strcmp(argv[i], "--embeddings-only")) saveEmbeddings = embeddingsOnly = true;
@@ -627,8 +642,10 @@ static int foldMain(int argc, char** argv) {
   // oracle.py --float32-attention's, the module's one bf16 cast neutralised - with it left in, 6MRR's trunk is 6.5e-5
   // and its first denoiser call 1.1e-4 from the oracle, where in float32 both are 1e-6 (README, "Exactness")
   if (!FAST && !oracle.empty()) ATOM_BF16 = false;
-  if (weights.empty() == (foldBundle.empty() || esmcBundle.empty())) {
-    fprintf(stderr, "--fold-bundle=<dir> and --esmc-bundle=<dir> (af3-any-model's files), or --weights=<dir> (a float32 export)\n");
+  // (a float32 export carries the tower; af3-any-model's checkpoint names it beside: --esmc-weights=)
+  if (!weights.empty() && !lf::isFloat32ExportOrExit(weights)) { foldBundle = weights; weights.clear(); }
+  if (weights.empty() ? foldBundle.empty() || esmcBundle.empty() : !esmcBundle.empty()) {
+    fprintf(stderr, "--weights=<dir> and --esmc-weights=<dir> (af3-any-model's files), or --weights=<a float32 export>\n");
     return 1;
   }
   auto tStart = std::chrono::steady_clock::now();

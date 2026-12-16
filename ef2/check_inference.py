@@ -69,9 +69,9 @@ def arrays(work, gpus):
 
 def resident(work, model="ef2-fast-600m", inputs=(INPUT,), controls=()):
     trunk, tower = weights(model)
-    server = [BIN, "-", f"--fold-bundle={trunk}", f"--esmc-bundle={tower}", "--fast", "--warm=96,800"]
+    server = [BIN, "-", f"--weights={trunk}", f"--esmc-weights={tower}", "--fast", "--warm=96,800"]
     features, _ = split(inputs)
-    feat = [str(ROOT / "cpp/featurise/ef2-featurise"), "{dir}", f"--fold-bundle={trunk}", *features]
+    feat = [str(ROOT / "cpp/featurise/ef2-featurise"), "{dir}", f"--weights={trunk}", *features]
     cases = []
     for name, extra in [("base", []), ("masked", ["--lm-mask-rate=0.5", *controls, *EXPORT])]:
         out = work / (name + ".pdb")

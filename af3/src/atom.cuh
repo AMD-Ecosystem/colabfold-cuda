@@ -1701,7 +1701,7 @@ inline float* buildTargetFeat(const std::string& plmOut = {}) {
     } else {
       // ESM2 3B here (plm/esm2.cuh): each protein chain alone, its rows gathered onto the tokens, zeros elsewhere
       if (!M.has("esm.ids")) { fprintf(stderr, "chai-1 reads ESM2 embeddings: the input has neither them nor esm.ids\n"); lfExit(1); }
-      if (!M.has("e/esm2/embed/weights")) { fprintf(stderr, "chai-1 reads ESM2: give af3 --esm-bundle=<a directory holding af3-any-model's lm/esm2.bin.zst>\n"); lfExit(1); }
+      if (!M.has("e/esm2/embed/weights")) { fprintf(stderr, "chai-1 reads ESM2: give af3 --esm-weights=<a directory holding af3-any-model's lm/esm2.bin.zst>\n"); lfExit(1); }
       esm = esmEmbeddings(tokens, E, plmOut);
     }
     linear<float, float>(esm, feat, tokens, E, C, P + "esmWeights", false, 1.f);

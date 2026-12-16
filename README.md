@@ -119,12 +119,36 @@ in each README's table (68 residues up to 512 or 1,044, depending on the model):
 The per-length tables, settings and reference versions are in each README's Speed section. This repository's
 binaries were last timed on 2026-11-30; the references in November 2026.
 
+### Precision
+
+Every binary has the same two paths. The default (`--fast`) stores in f16/bf16 on the tensor cores and accumulates in
+float32; `--exact` is float32 throughout, the path each port's gate holds to its float32 reference at about 1e-6. On a
+card with FP8 tensor instructions (compute capability 8.9 and up: L4, RTX, Blackwell; not Hopper, where these forms
+measured slower) the default also takes FP8 forms of the largest matrix products, an approximation `--no-fp8` turns
+off; without them a fold is the one an A100 makes. What differs is the weights and that FP8 default:
+
+| Command | Weights (af3-any-model's, unless noted) | FP8 by default |
+|---|---|---|
+| `cf-af3` | int8, decoded on the device | yes |
+| `cf-af2` | int8 | yes |
+| `cf-ef2` | int8 trunk and ESM-C tower | yes |
+| `cf-plm` | int8 towers (`--exact` is float32 arithmetic only on float weights) | yes |
+| `cf-rfd4p` | int8; its fast path is TF32 and f16 | yes |
+| `cf-bioemu2` | int8 | no: `--fp8` asks (every sample shares one trunk, so its error moves the whole ensemble) |
+| `cf-msap` | float32, exported by you; its fast path keeps the pair in bf16 | yes |
+
+How far each path lands from the reference is in each README's Accuracy section.
+
 ## Weights and their terms
 
 A model's weights download the first time it is used, into `~/.cache/localfold` (or `--weights-dir=<dir>`), where
-every binary - and LocalFold, and colabfold-metal on a Mac - finds the same copy. They come from the bundles LocalFold
-publishes and from
-[af3-any-model](https://huggingface.co/sokrypton/af3-any-model).
+every binary - and LocalFold, and colabfold-metal on a Mac - finds the same copy. They come from
+[af3-any-model](https://huggingface.co/sokrypton/af3-any-model), every file from one pinned revision of it.
+`--weights=<dir>` names a model's weights already on disk instead, on every binary: af3-any-model's checkpoint as
+published (a `*.bin.zst`), or a float32 export for the stage oracles (`model.idx`) - which one is read off the directory.
+The second model a port reads beside its own is named the same way: ESMFold2's ESM-C tower `--esmc-weights=`, Chai-1's
+ESM2 `--esm-weights=`. (`--bundle=`, `--int8=`, `--fold-bundle=`, `--esmc-bundle=` and `--esm-bundle=`, the old
+names, are still read.)
 
 **The weights are not this repository's, and each carries its authors' licence.** Check it before any use beyond
 research:
@@ -136,7 +160,7 @@ research:
   [CC BY 4.0 parameters licence](https://github.com/google-deepmind/alphafold/blob/main/WEIGHTS_LICENSE).
 - **RFD4-Proteina**'s weights are [BSD 3-Clause](https://huggingface.co/nvidia/RFD4-Proteina/blob/main/LICENSE) (the Institute for Protein Design, University of
   Washington; released by NVIDIA). It reads the checkpoint as af3-any-model publishes it (int8, fetched the first
-  time, or `--int8=`) or float32 weights exported from NVIDIA's checkpoint. See [`rfd4p/README.md`](rfd4p/README.md).
+  time, or `--weights=`) or float32 weights exported from NVIDIA's checkpoint. See [`rfd4p/README.md`](rfd4p/README.md).
 - **OpenDDE-v2** (`--model=opendde_v2`) is Aureka's, under the
   [OpenDDE-v2 Community License](https://huggingface.co/sokrypton/af3-any-model/blob/main/opendde/LICENSE-OpenDDE-v2.md):
   free for research and internal use; **running it as a service for others needs prior notice to Aureka**

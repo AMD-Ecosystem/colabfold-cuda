@@ -2,7 +2,7 @@
 // checkpoints, as the reference runs them), from af2/export_input.mjs's features and
 // dev/tools/af2/export_weights.py's weights.
 //
-//   af2 <input dir> --bundle=<dir> [--out=fold.pdb] [--recycles=N]   (af3-any-model's alphafold2/<model>*.bin.zst)
+//   af2 <input dir> --weights=<dir> [--out=fold.pdb] [--recycles=N]   (af3-any-model's alphafold2/<model>*.bin.zst)
 //   af2 <input dir> --weights=<dir> [--oracle=<dir>] ...      (export_weights.py's: DeepMind's float32)
 //
 // With --oracle (af2/oracle.py's dump of the reference on this same input), pass 0 is checked
@@ -202,6 +202,7 @@ static std::string writeWarmInput(int L, int N, int E, int T) {
 // where the weights carry its head (the page's multimer bundle does not), the token layout - and
 // <stem>_summary_confidences.json (pTM, ipTM for a complex, mean pLDDT)
 static inline std::vector<float> contactsChunked(const float* pair, int L);   // (below)
+static LF_TLS bool saveDistogram = false;   // --save-distogram: <stem>_distogram.npy, the head's probabilities, as cf-af3's
 void writeConfidences(const std::string& pdb, const float* pair, int L, const float* mask37, const std::vector<int>& aatype,
                              const std::vector<int>& asym, const std::vector<int>& ri, int firstAsym,
                              const std::vector<float>& plddt, const std::vector<float>& pae, float ptm, float iptm,
@@ -221,6 +222,20 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
     float* cp = scratch<float>("head.contactP", pairs);      // (bins 0..18 lie below 8 A: breaks 2.3125 + 0.3125 b)
     contactPairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(dg, pairs, cp);
     contact = download(cp, pairs);
+  }
+  if (saveDistogram) {   // the distogram head's probabilities (L x L x 64, softmax over the bins), as cf-af3 writes them
+    if (!M.has("w/distogram_head/half_logits/weights")) { fprintf(stderr, "--save-distogram: this checkpoint has no distogram head\n"); lfExit(1); }
+    float* dh = scratch<float>("head.dgramHalf", pairs * 64); float* dg = scratch<float>("head.dgram", pairs * 64);
+    linearB(pair, "distogram_head/half_logits", -1, dh, pairs, 128, 64);
+    symmetriseK<<<blocks(pairs * 64), 256, 0, STREAM>>>(dh, dg, L, 64);
+    std::vector<float> p = download(dg, pairs * 64);
+    for (size_t q = 0; q < pairs; ++q) {   // (max-shifted, the sum in double: af3.cu's)
+      float* r = p.data() + q * 64; float mx = r[0];
+      for (int b = 1; b < 64; ++b) mx = std::max(mx, r[b]);
+      double sum = 0; for (int b = 0; b < 64; ++b) { r[b] = std::exp(r[b] - mx); sum += r[b]; }
+      for (int b = 0; b < 64; ++b) r[b] = (float)(r[b] / sum);
+    }
+    writeNpy(stem + "_distogram.npy", p, {(size_t)L, (size_t)L, (size_t)64});
   }
   auto chainId = [&](int i) { return cifPath(pdb) ? chainLabel(asym[i] - firstAsym + 1) : std::string(1, pdbChain(asym[i] - firstAsym)); };
   auto matrix = [&](FILE* f, const std::vector<float>& m) {
@@ -903,7 +918,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 static LF_TLS bool DETACH = false;
 static LF_TLS bool IN_MULTI = false;     // a thread of --multi: serving ends by returning, not by ending the process
 static int foldMain(int argc, char** argv) {
-  if (argc < 2) { fprintf(stderr, "usage: af2 <input dir> (--bundle=<dir> | --weights=<dir>) [--oracle=<dir>] [--out=fold.pdb] [--recycles=N]\n"); return 1; }
+  if (argc < 2) { fprintf(stderr, "usage: af2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--recycles=N]\n"); return 1; }
   std::string weights, bundleDir, oracle, out = "fold.pdb", warmShape, serveDir; int recycles = -1; bool profile = false, waitInput = false, waitForever = false;
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
@@ -911,10 +926,10 @@ static int foldMain(int argc, char** argv) {
     if (ex && fa) { fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1; }
     FAST = !ex; }
   for (int i = 2; i < argc; ++i) {
-    if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
-    else if (!strncmp(argv[i], "--bundle=", 9)) bundleDir = argv[i] + 9;      // af3-any-model's checkpoint, as published
+    if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;   // af3-any-model's checkpoint, or a float32 export
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
     else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
+    else if (!strcmp(argv[i], "--save-distogram")) saveDistogram = true;
     else if (!strcmp(argv[i], "--embeddings-only")) saveEmbeddings = embeddingsOnly = true;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
     else if (!strncmp(argv[i], "--recycles=", 11)) recycles = atoi(argv[i] + 11);
@@ -931,7 +946,8 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;   // stay up, folding each job dropped there
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
-  if (weights.empty() == bundleDir.empty()) { fprintf(stderr, "--bundle=<dir>, or --weights=<dir>\n"); return 1; }
+  if (weights.empty()) { fprintf(stderr, "--weights=<dir> is required\n"); return 1; }
+  if (!lf::isFloat32ExportOrExit(weights)) { bundleDir = weights; weights.clear(); }
   if (saveEmbeddings && ((embeddingsOnly && RELAX) || TOLERANCE > 0 || !serveDir.empty() || !FRAMES_DIR.empty() || !oracle.empty() || out == "/dev/null")) {
     fprintf(stderr, "embedding export requires one local job with fixed passes and an output prefix\n");
     return 1;

@@ -53,7 +53,7 @@ static void writeOffsets(const std::string& path, const std::vector<int64_t>& of
 
 static const char* USAGE =
   "cf-plm --model=esm2-3b|esmc-300m|esmc-600m|esmc-6b (--sequence=SEQ | --fasta=FILE) [--out=PREFIX]\n"
-  "       [--layer=K] [--bundle=DIR | --weights-dir=DIR] [--fast | --exact] [--no-fp8]\n"
+  "       [--layer=K] [--weights=DIR | --weights-dir=DIR] [--fast | --exact] [--no-fp8]\n"
   "  --layer     the state after K blocks: 0 the embedding, the last (30, 36 or 80; the default) after the final\n"
   "              LayerNorm, a negative K counted back from it (-1 the last); no block past it is run\n"
   "  --sequence  one protein chain: PREFIX_embeddings.npy, one float32 row per residue\n"
@@ -72,7 +72,7 @@ static int run(int argc, char** argv) {
     else if (!a.find("--sequence=")) sequence = a.substr(11);
     else if (!a.find("--fasta=")) fasta = a.substr(8);
     else if (!a.find("--layer=")) layerArg = a.substr(8);
-    else if (!a.find("--bundle=")) bundle = a.substr(9);
+    else if (!a.find("--weights=")) bundle = a.substr(10);   // (--bundle=, its old name, rewritten by processSettings)
     else if (!a.find("--weights-dir=")) home = a.substr(14);
     else if (!a.find("--out=")) out = a.substr(6);
     else if (a == "--exact") exact = true;
@@ -81,9 +81,12 @@ static int run(int argc, char** argv) {
   }
   const bool esm2Model = model == "esm2-3b";
   const bool small = model == "esmc-300m", medium = model == "esmc-600m";
+  if (!home.empty() && !bundle.empty()) throw std::runtime_error("--weights= names the weights, --weights-dir= where they are fetched: give one");
   if ((!esm2Model && !small && !medium && model != "esmc-6b") || sequence.empty() == fasta.empty() || out.empty() ||
-      (fast && exact) || (!home.empty() && !bundle.empty()))
+      (fast && exact))
     throw std::runtime_error(std::string("--model and one of --sequence or --fasta are required\n") + USAGE);
+  if (!bundle.empty() && lf::isFloat32Export(bundle))
+    throw std::runtime_error("--weights=" + bundle + " is a float32 export: cf-plm reads af3-any-model's checkpoint");
   const bool batch = !fasta.empty();
   std::vector<Record> records = batch ? readFasta(fasta) : std::vector<Record>{{"sequence", sequence}};
   for (auto& r : records) checkSequence(r.name, r.sequence);   // (every record, before any weights are fetched)

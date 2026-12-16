@@ -431,7 +431,7 @@ for a weight and then a bias left both names pointing at the bias.
 
 ## The published int8 bundle
 
-`--int8=model-rfd4p-int8` reads the bundle `sokrypton/rfd4-proteina-webgpu` publishes, as the page
+`--weights=model-rfd4p-int8` reads the bundle `sokrypton/rfd4-proteina-webgpu` publishes, as the page
 does: 11 core shards, 331 MB, int8 codes with a float16 scale a block of 64, decoded on the device
 into the same names the float32 export writes. The architecture scalars come from its `config.json`
 where the export writes them as `m meta/...`, so the port sizes itself identically either way.
@@ -520,7 +520,7 @@ else on the path.
 
 ```
 ./cf-rfd4p --job=<job.json> --weights=rfd4p/weights-f32 --out=design.pdb
-./cf-rfd4p --job=<job.json> --int8=model-rfd4p-int8 --out=design.pdb
+./cf-rfd4p --job=<job.json> --weights=model-rfd4p-int8 --out=design.pdb
 ```
 
 🔴 **THE SECOND LINE IS A WHOLE DESIGN WITH NO FLOAT CHECKPOINT**, which is the difference between
@@ -1688,10 +1688,10 @@ folded into each; `--example=<name>` picks one (a file with several and no `--ex
 
 From "Flags" - the featurised-directory, oracle-arm and standalone-featuriser paragraph:
 
-`./cf-rfd4p <input dir> (--int8=<bundle> | --weights=<dir>) ...` folds an already featurised directory, and
+`./cf-rfd4p <input dir> (--weights=<bundle> | --weights=<dir>) ...` folds an already featurised directory, and
 `--oracle=`, `--gen-oracle=`, `--enc-oracle=`, `--generate=`, `--encoder=` and `--dump-sample=` compare the port with
 its references stage by stage; they are described in [`dev/rfd4p.md`](../dev/rfd4p.md). The featuriser alone is
-`cpp/rfd4p/featurise/rfd4p-featurise <out dir> --spec=<job> --generate --int8=<bundle>` (`--ccd=<file>` reads a
+`cpp/rfd4p/featurise/rfd4p-featurise <out dir> --spec=<job> --generate --weights=<bundle>` (`--ccd=<file>` reads a
 local CCD there).
 
 From "The gate" - the last sentence:

@@ -2,13 +2,13 @@
 //
 //   cf-rfd4p <input dir> --weights=<dir> [--oracle=<dir>] [--out=<path>]
 //
-//   cf-rfd4p --job=<spec.json> [--int8=<bundle> | --weights=<dir>] [--weights-dir=<dir>] [--out=<design.pdb>]
+//   cf-rfd4p --job=<spec.json> [--weights=<dir>] [--weights-dir=<dir>] [--out=<design.pdb>]
 //
 // `<input dir>` is `rfd4p/export_input.mjs`'s `model.idx`/`model.bin`: the trunk's features for
 // one sampler step, which is the differential path. `--job=` is the whole thing in one process -
 // the spec read, the mmCIF featurised (`featurise/featurise.cpp`, linked in), the flow loop run and
-// a structure written. `--weights=` is `export_weights.mjs`'s float32 directory and `--int8=` the
-// published bundle through `Model::loadBundle` - a `--job=` naming neither fetches that bundle into the weights
+// a structure written. `--weights=` is af3-any-model's rfd4p/ through `Model::loadBundle`, or
+// `export_weights.mjs`'s float32 directory (cpp/featurise/weights_dir.h tells them apart; `--int8=` is its old name) - a `--job=` without one fetches that bundle into the weights
 // directory (cpp/featurise/fetch.h: `--weights-dir=`, else ~/.cache/localfold); `--oracle=` is the CPU reference's answer stage by
 // stage, and turns the first form into the differential that gates the port.
 //
@@ -909,7 +909,6 @@ int foldMain(int argc, char** argv) {
     if (!f.compare(0, 10, "--weights=")) o.weights = value("weights");
     else if (!f.compare(0, 9, "--oracle=")) o.oracle = value("oracle");
     else if (!f.compare(0, 11, "--generate=")) o.gen = f.substr(11);
-    else if (!f.compare(0, 7, "--int8=")) o.int8 = f.substr(7);
     else if (!f.compare(0, 13, "--gen-oracle=")) o.genOracle = f.substr(13);
     else if (!f.compare(0, 13, "--enc-oracle=")) o.encOracle = f.substr(13);
     else if (!f.compare(0, 10, "--encoder=")) o.enc = f.substr(10);
@@ -924,8 +923,9 @@ int foldMain(int argc, char** argv) {
     else if (f == "--refold=af3" || f == "--refold=af2") o.refold = f.substr(9);
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
+  if (!o.weights.empty() && !lf::isFloat32ExportOrExit(o.weights)) { o.int8 = o.weights; o.weights.clear(); }
   if (o.weights.empty() && o.int8.empty()) {
-    fprintf(stderr, "one of --weights=<dir> or --int8=<dir> is required\n");
+    fprintf(stderr, "--weights=<dir> is required\n");
     return 1;
   }
   return run(o);
@@ -945,7 +945,6 @@ int jobMain(int argc, char** argv) {
     const std::string f = argv[i];
     if (!f.compare(0, 6, "--job=")) job = f.substr(6);
     else if (!f.compare(0, 10, "--weights=")) { weights = f.substr(10); keep.push_back(f); }
-    else if (!f.compare(0, 7, "--int8=")) { int8 = f.substr(7); keep.push_back(f); }
     else if (!f.compare(0, 11, "--work-dir=")) outDir = f.substr(11);
     else if (!f.compare(0, 14, "--weights-dir=")) weightsDir = f.substr(14);
     else if (!f.compare(0, 10, "--ccd-dir=")) {      // (where a structure's components fetched from the RCSB are cached)
@@ -955,6 +954,7 @@ int jobMain(int argc, char** argv) {
     else keep.push_back(f);
   }
   // (neither named: the published int8 bundle, fetched the first time - as every other port's --model is)
+  if (!weights.empty() && !lf::isFloat32ExportOrExit(weights)) { int8 = weights; weights.clear(); }
   if (weights.empty() && int8.empty()) {
     try {
       int8 = lf::fetch::model(weightsDir.empty() ? lf::fetch::home() : weightsDir, "rfd4p").dirs[0];
@@ -962,7 +962,7 @@ int jobMain(int argc, char** argv) {
       fprintf(stderr, "%s\n", e.what());
       return 1;
     }
-    keep.push_back("--int8=" + int8);
+    keep.push_back("--weights=" + int8);
   }
   if (outDir.empty()) {
     if (access(job.c_str(), R_OK)) { fprintf(stderr, "no %s\n", job.c_str()); return 1; }
@@ -975,12 +975,12 @@ int jobMain(int argc, char** argv) {
       close(fd);
     }
   }
-  // 🔴 THE FEATURISER READS THE PUBLISHED BUNDLE TOO, so `--int8=` alone is a whole design with no
+  // 🔴 THE FEATURISER READS THE PUBLISHED BUNDLE TOO, so `--weights=` alone is a whole design with no
   // float checkpoint - which is the difference between a run anybody can make and one that needs
   // NVIDIA's whole float release downloaded. Every table it wants is float32 in that bundle by the
   // bundle's own rule: only the matrices are coded.
   std::vector<std::string> fargs = {"rfd4p-featurise", outDir, "--spec=" + job, "--generate",
-                                    int8.empty() ? "--weights=" + weights : "--int8=" + int8};
+                                    "--weights=" + (int8.empty() ? weights : int8)};
   // A seed given to the fold is the job's seed, and both halves need it.
   for (const std::string& f : keep) {
     // (and which example of a spec holding several - upstream's YAML shape: `--example=<name>`)
@@ -1054,9 +1054,8 @@ int main(int argc, char** argv) {
       "  --ccd-dir=<dir>         where components fetched from the RCSB are cached (default ~/.cache/localfold/ccd)\n"
       "  --weights-dir=<dir>     where af3-any-model's weights are kept, and downloaded to the first time\n"
       "                          (default ~/.cache/localfold)\n"
-      "  --int8=<dir> | --weights=<dir>\n"
-      "                          a directory holding af3-any-model's rfd4p*.bin.zst and config.json, or float32 weights\n"
-      "                          exported from NVIDIA's checkpoint\n"
+      "  --weights=<dir>         a directory holding af3-any-model's rfd4p*.bin.zst and config.json, or float32 weights\n"
+      "                          exported from NVIDIA's checkpoint (--int8= and --bundle= are its old names)\n"
       "  --config=<config.json>  the checkpoint's config.json (the one beside the weights by default)\n"
       "\n"
       "PRECISION AND DIAGNOSTICS\n"
@@ -1065,7 +1064,7 @@ int main(int argc, char** argv) {
       "  --mem                   device memory in use at each phase, and the largest scratch buffers\n"
       "\n"
       "DEVELOPMENT (checking against the reference)\n"
-      "  cf-rfd4p <input dir> (--int8=<bundle> | --weights=<dir>) ...   fold an already featurised directory\n"
+      "  cf-rfd4p <input dir> --weights=<dir> ...   fold an already featurised directory\n"
       "  --oracle=<dir> --gen-oracle=<dir> --enc-oracle=<dir> --dump-sample=<path>\n"
       "                          the reference's stages compared, and the sampler's state dumped (dev/rfd4p.md)\n");
     return help ? 0 : 1;

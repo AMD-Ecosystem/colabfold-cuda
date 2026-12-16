@@ -42,6 +42,7 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#include "../../cpp/featurise/weights_dir.h"   // --weights=, and its old spellings rewritten
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
   fprintf(stderr, "CUDA %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); lfExit(1); } } while (0)
@@ -109,7 +110,10 @@ inline const ProcessSettings& proc() { return processSettingsHeld(); }
 // whose FP8 forms are off unless asked for (BioEmu2: its FP8 is the trunk's, which every sample of a job is conditioned
 // on, so its error moves the whole ensemble - issue #19), and --fp8 asks; --no-fp8 is then the default, still accepted.
 // Every other port leaves --fp8 in argv, where its parser refuses it by name.
+// The weights flags' old spellings (--bundle=, --int8=, --fold-bundle=, --esmc-bundle=, --esm-bundle=) are rewritten to
+// --weights=, --esmc-weights= and --esm-weights= here too, so no port's parser lists them (cpp/featurise/weights_dir.h).
 inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
+  lf::canonicalWeightsArgs(argc, argv);
   ProcessSettings& s = processSettingsHeld();
   s.noFp8 = !fp8ByDefault;
   int kept = 1;
