@@ -979,7 +979,7 @@ struct Model {
   // With `lines` (the port's WEIGHT WALK - cpp/featurise/af3_weights.h for the AF3 lineage, af2_weights.h for
   // AlphaFold 2 - handed the bundle's tensor names and shapes), the entries are the walk's instead: each `b` line a
   // slice of a bundle tensor under the port's own name, each `z` zeros, `p` derived (ones, a scale folded into a
-  // projection, a strided view), `c` literal values, each `m` metadata as it is. (These lines were once files,
+  // projection, a strided view), `c` literal values (`I` integer ones), each `m` metadata as it is. (These lines were once files,
   // cuda/*/maps/*.map, written offline from a float32 export; the walk works them out from the bundle itself.)
   using WeightLines = std::function<std::vector<std::string>(const std::map<std::string, std::vector<long long>>& shapes)>;
   void loadBundle(const std::string& dir, const std::string& prefix, const WeightLines& lines = nullptr,
@@ -1160,6 +1160,12 @@ struct Model {
           in >> n; std::vector<float> v(n);
           for (size_t k = 0; k < n && in; ++k) in >> v[k];
           if (in.fail()) { fprintf(stderr, "%s: a malformed c line for %s\n", mapName.c_str(), name.c_str()); lfExit(1); }
+          b.kind = 8; b.file = -1; b.byteOffset = sg.consts.size(); sg.consts.push_back(std::move(v));
+        }
+        else if (kind == 'I') {      // (int32 literals, kept as their bits: read through Idev, as an `i` view is)
+          in >> n; std::vector<float> v(n);
+          for (size_t k = 0; k < n && in; ++k) { long long x; in >> x; int32_t i = (int32_t)x; memcpy(&v[k], &i, 4); }
+          if (in.fail()) { fprintf(stderr, "%s: a malformed I line for %s\n", mapName.c_str(), name.c_str()); lfExit(1); }
           b.kind = 8; b.file = -1; b.byteOffset = sg.consts.size(); sg.consts.push_back(std::move(v));
         }
         else if (kind == 'p') {

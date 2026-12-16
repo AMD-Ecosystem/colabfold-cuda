@@ -38,12 +38,12 @@ Q=$(sed -n 2p fixtures/5caj-a.a3m)        # 5CAJ's query, the alignment's first 
 
 | `--model=` | | download |
 |---|---|---:|
-| `model_1_ptm` (default), `model_2_ptm` | AlphaFold 2 monomer (pTM heads), with a template embedder | 74 MB, + 43 MB for model 2 |
-| `model_3_ptm`, `model_4_ptm`, `model_5_ptm` | the monomer's template-free models | 74 + 43 MB |
-| `model_1_multimer_v3` ... `model_5_multimer_v3` | AlphaFold-Multimer v3, all five with templates | 74 MB, + 43 MB for 2-5 |
+| `model_1_ptm` (default), `model_2_ptm` | AlphaFold 2 monomer (pTM heads), with a template embedder | 91 MB each |
+| `model_3_ptm`, `model_4_ptm`, `model_5_ptm` | the monomer's template-free models | 90 MB each |
+| `model_1_multimer_v3` ... `model_5_multimer_v3` | AlphaFold-Multimer v3, all five with templates | 91 MB each |
 
-These are LocalFold's published weights: model 1 of each family stored as int5, models 2-5 as 3-bit
-differences on it.
+These are DeepMind's parameters as af3-any-model publishes them (`alphafold2/<model>.int8.bin.zst`): every array of
+the released `.npz`, re-stored int8.
 
 A complex can go through either family. The multimer models were trained on complexes; a monomer model folds the
 chains joined with a residue-index gap, with a block-diagonal alignment.
@@ -144,8 +144,9 @@ complete, so a viewer can poll the directory.
 
 AlphaFold 2's parameters are Google DeepMind's, released under CC BY 4.0.
 
-They are downloaded once into `model/`, `model-multimer/` and `model-{mono,multi}-<N>-delta/` in
-`~/.cache/localfold`, or in the directory `--weights-dir=<dir>` names. `cpp/featurise/fetch-weights model_3_ptm ...`
+They are downloaded once, from
+[sokrypton/af3-any-model](https://huggingface.co/sokrypton/af3-any-model/tree/main/alphafold2), into
+`af3am-<model>/` in `~/.cache/localfold`, or in the directory `--weights-dir=<dir>` names. `cpp/featurise/fetch-weights model_3_ptm ...`
 downloads them without folding (it takes `--weights-dir` too).
 
 ## Accuracy
@@ -156,13 +157,14 @@ weights (the gate's cases and baseline):
 
 | case | CA RMSD | pLDDT |
 |---|---:|---:|
-| 6MRR from its sequence | 1.91 Å | 84.6 |
-| 5CAJ with its 7907-row alignment | 1.83 Å | 95.9 |
-| 5CAJ with its crystal as a template | 0.22 Å | 97.2 |
-| 1BRS A:D with its crystal as a template | 0.28 Å | 95.4 |
+| 6MRR from its sequence | 1.88 Å | 85.4 |
+| 5CAJ with its 7907-row alignment | 1.81 Å | 96.0 |
+| 5CAJ with its crystal as a template | 0.21 Å | 97.5 |
+| 1BRS A:D with its crystal as a template | 0.32 Å | 94.7 |
 
-The published int5 weights cost little against DeepMind's float32 ones: 6MRR 1.88 Å / pLDDT 85.2 and 5CAJ with its
-crystal 0.21 Å / 97.4 on float32. This port and ColabFold fold 6MRR and 5CAJ to within 0.02 Å of each other against
+The int8 weights cost little against DeepMind's float32 ones: a fold from af3-any-model's float32 file
+(`--bundle=<dir>` holding `model_1_ptm.bin.zst`) is bit-identical to one from the `.npz` converted by the reference
+code, and int8 moves 6MRR's pLDDT from 85.25 to 85.44. This port and ColabFold fold 6MRR and 5CAJ to within 0.02 Å of each other against
 the crystal.
 
 ## Speed

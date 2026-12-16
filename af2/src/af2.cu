@@ -940,7 +940,13 @@ static int foldMain(int argc, char** argv) {
   if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
   auto t0 = std::chrono::steady_clock::now();
   if (!weights.empty()) M.load(weights);
-  else                    // the page's bundle read as published, through the weight walk (cpp/featurise/af2_weights.h)
+  else if (!findBlob(bundleDir).empty()) {        // af3-any-model's alphafold2/<model>.bin.zst: DeepMind's checkpoint as published
+    if (!deltaDir.empty()) { fprintf(stderr, "--delta is for a page bundle; a checkpoint is a whole model\n"); return 1; }
+    M.loadBundle(bundleDir, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
+      lf::weights::Shapes S; S.shape = shapes;
+      return lf::weights::af2BlobWeightLines(S);
+    });
+  } else                  // the page's bundle read as published, through the weight walk (cpp/featurise/af2_weights.h)
     M.loadBundle(bundleDir, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
       lf::Json manifest = lf::parseJson(lf::weights::readText(bundleDir + "/manifest.json"));
       std::string deltaModel;
