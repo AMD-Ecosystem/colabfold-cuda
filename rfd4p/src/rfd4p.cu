@@ -72,7 +72,7 @@ int run(const Opts& o) {
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
   // The published int8 bundle, decoded on the device into the same names the float32 export writes.
-  if (!o.int8.empty()) rfd4p::loadInt8Bundle(o.int8, o.int8 + "/shards");
+  if (!o.int8.empty()) rfd4p::loadBlob(o.int8);      // af3-any-model's rfd4p/ (a .bin.zst and config.json)
   F32_TF32 = o.fast;
   CB(cublasSetMathMode(H, o.fast ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
 
@@ -1052,11 +1052,12 @@ int main(int argc, char** argv) {
       "  --refold[=af3|af2]      with --metrics: refold each design that passes the filters with ./cf-af3 (default) or ./cf-af2\n"
       "  --work-dir=<dir>        where the featurised input is written (<job>.featurised)\n"
       "  --ccd-dir=<dir>         where components fetched from the RCSB are cached (default ~/.cache/localfold/ccd)\n"
-      "  --weights-dir=<dir>     where the published int8 weights are kept, and downloaded to the first time\n"
+      "  --weights-dir=<dir>     where af3-any-model's weights are kept, and downloaded to the first time\n"
       "                          (default ~/.cache/localfold)\n"
-      "  --int8=<bundle> | --weights=<dir>\n"
-      "                          another int8 bundle directory, or float32 weights exported from NVIDIA's checkpoint\n"
-      "  --config=<config.json>  the checkpoint's config.json (the bundle's own by default)\n"
+      "  --int8=<dir> | --weights=<dir>\n"
+      "                          a directory holding af3-any-model's rfd4p*.bin.zst and config.json, or float32 weights\n"
+      "                          exported from NVIDIA's checkpoint\n"
+      "  --config=<config.json>  the checkpoint's config.json (the one beside the weights by default)\n"
       "\n"
       "PRECISION AND DIAGNOSTICS\n"
       "  --exact                 float32 throughout, slower; the default is TF32 and f16 on the tensor cores\n"

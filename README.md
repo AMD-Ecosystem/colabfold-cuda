@@ -135,8 +135,8 @@ research:
 - **AlphaFold 2** is under DeepMind's
   [CC BY 4.0 parameters licence](https://github.com/google-deepmind/alphafold/blob/main/WEIGHTS_LICENSE).
 - **RFD4-Proteina**'s weights are [BSD 3-Clause](https://huggingface.co/nvidia/RFD4-Proteina/blob/main/LICENSE) (the Institute for Protein Design, University of
-  Washington; released by NVIDIA). It reads LocalFold's published int8 bundle (fetched the first time, or
-  `--int8=`) or float32 weights exported from NVIDIA's checkpoint. See [`rfd4p/README.md`](rfd4p/README.md).
+  Washington; released by NVIDIA). It reads the checkpoint as af3-any-model publishes it (int8, fetched the first
+  time, or `--int8=`) or float32 weights exported from NVIDIA's checkpoint. See [`rfd4p/README.md`](rfd4p/README.md).
 - **OpenDDE-v2** (`--model=opendde_v2`) is Aureka's, under the
   [OpenDDE-v2 Community License](https://huggingface.co/sokrypton/af3-any-model/blob/main/opendde/LICENSE-OpenDDE-v2.md):
   free for research and internal use; **running it as a service for others needs prior notice to Aureka**

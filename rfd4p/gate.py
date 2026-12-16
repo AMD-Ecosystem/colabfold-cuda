@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""RFD4-Proteina's gate, natively: every job through ./cf-rfd4p --job=<spec> from the published int8 bundle alone - no
+"""RFD4-Proteina's gate, natively: every job through ./cf-rfd4p --job=<spec> from af3-any-model's int8 weights alone - no
 JavaScript, no float checkpoint.
 
-    python3 rfd4p/gate.py [--write] [--only=<case or arm>] [--int8=<bundle dir>] [--tmp=<dir>]
+    python3 rfd4p/gate.py [--write] [--only=<case or arm>] [--int8=<weights dir>] [--tmp=<dir>]
 
 Four arms:
 
@@ -25,9 +25,9 @@ here must not move: the designs this binary makes from these jobs at seed 0.
 gate_baseline.py) lands on another member of the distribution, so a moved number on a different card is a question,
 not a failure. --write re-records after a deliberate change - only then.
 
-The weights are nvidia/RFD4-Proteina's (BSD 3-Clause, the Institute for Protein Design), as LocalFold's page reads
-them: the int8 bundle (manifest.json, config.json, shards/), read from --int8=<dir>, else
-~/.cache/localfold/model-rfd4p-int8 - fetched there the first time (cpp/featurise/fetch-weights rfd4p).
+The weights are nvidia/RFD4-Proteina's (BSD 3-Clause, the Institute for Protein Design), as af3-any-model publishes
+them: rfd4p.int8.bin.zst and config.json, read from --int8=<dir>, else fetched (cpp/featurise/fetch-weights rfd4p)
+into ~/.cache/localfold/af3am-rfd4p.
 """
 import glob
 import json
@@ -195,11 +195,11 @@ def held(got, want):
 def main():
     write = "--write" in sys.argv
     only = option("only").split(",") if option("only") else None
-    bundle = option("int8", os.path.expanduser("~/.cache/localfold/model-rfd4p-int8"))
+    bundle = option("int8", os.path.expanduser("~/.cache/localfold/af3am-rfd4p"))
     if not option("int8"):    # (the default: fetched as a user's first run fetches it)
         subprocess.run([os.path.join(REPO, "cpp", "featurise", "fetch-weights"), "rfd4p"], check=True)
-    if not os.path.exists(os.path.join(bundle, "manifest.json")) or not glob.glob(os.path.join(bundle, "shards", "*.bin")):
-        sys.exit(f"no RFD4-Proteina int8 bundle at {bundle} (manifest.json and shards/)")
+    if not os.path.exists(os.path.join(bundle, "config.json")) or not glob.glob(os.path.join(bundle, "*.bin.zst")):
+        sys.exit(f"no RFD4-Proteina weights at {bundle} (af3-any-model's rfd4p*.bin.zst and config.json)")
     if not os.access(BINARY, os.X_OK):
         sys.exit(f"{os.path.relpath(BINARY, REPO)} is not built - bash build.sh rfd4p")
     base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}

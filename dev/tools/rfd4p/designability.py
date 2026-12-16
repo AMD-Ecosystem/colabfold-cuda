@@ -7,7 +7,7 @@ designable at < 2 A - with the refold's pLDDT.
                                          [--ef2-trunk=<dir>] [--ef2-tower=<dir>]
 
 The arms: --arm-flag= names the flag the "off" arm adds (default --no-fp8, every FP8 form off: the pair transition and
-whatever else the card takes in FP8). Bundles, each a flag: --int8= (~/.cache/localfold/model-rfd4p-int8),
+whatever else the card takes in FP8). Bundles, each a flag: --int8= (~/.cache/localfold/af3am-rfd4p),
 --ef2-trunk= (~/.cache/localfold/af3am-esmfold2_fast), --ef2-tower= (~/.cache/localfold/af3am-esmc) - af3-any-model's
 blobs, which `cpp/featurise/fetch-weights ef2-fast` fetches. Needs numpy, and cf-rfd4p and cf-ef2 built (bash build.sh rfd4p ef2).
 Written on the DGX Spark (2026-11-13); see dev/rfd4p-fp8-handoff.md.
@@ -23,7 +23,7 @@ parser.add_argument("out", help="the output directory")
 parser.add_argument("spec", help="L:N,L:N,... - N designs at each length L")
 parser.add_argument("seed", nargs="?", help="the designs' seed (cf-rfd4p --seed=)")
 parser.add_argument("--arm-flag", default="--no-fp8", help="the flag the off arm adds (default --no-fp8)")
-parser.add_argument("--int8", default=os.path.join(CACHE, "model-rfd4p-int8"), help="cf-rfd4p's int8 bundle")
+parser.add_argument("--int8", default=os.path.join(CACHE, "af3am-rfd4p"), help="af3-any-model's rfd4p weights")
 parser.add_argument("--ef2-trunk", default=os.path.join(CACHE, "af3am-esmfold2_fast"), help="the refolder's trunk blob")
 parser.add_argument("--ef2-tower", default=os.path.join(CACHE, "af3am-esmc"), help="the refolder's ESM-C blob")
 ARGS = parser.parse_args()
