@@ -10,6 +10,9 @@
              (export_input.mjs + oracle.py), so this arm checks what this machine has.
   served   - the fold cases again on one resident server a model, as the worker runs it (served.py), each
              held to its own cold fold: what a fresh process cannot see (state one job leaves the next).
+  multi    - cf-af2 --multi, the worker's "All 5": two models' lanes in one process, each lane's fold held to its
+             own cold fold, and a lane that cannot start ending the process rather than leaving its client waiting.
+  refusals - a template on a template-free model, a fifth template slot: refused by name, nonzero.
 
     python3 af2/gate.py                 # both arms against the baseline
     python3 af2/gate.py --write         # re-record the fold baseline
@@ -70,6 +73,9 @@ ORACLE_BOUND = {"f32": (1e-4, 1e-4, 1e-5), "fast": (2e-2, 5e-3, 2e-3)}
 # whole-pass pair and atoms to twice the largest draw seen (dev/af2.md, "Gate").
 ORACLE_BOUND_CASE = {("data-1brs", "fast"): (5e-2, 1e-2, 2e-3)}
 MULTIMER = "model_1_multimer_v3"
+# --defaults is job mode's (cpp standalone.cpp expands it from run_defaults.h): the served arm folds its expansion, as
+# written here - ColabFold 1.6.3's for model 1 - so the two disagreeing is a served fold off its cold one
+DEFAULTS = {"model_1_ptm": ["--recycles=3", "--max-msa=512", "--max-extra=5120"]}
 
 
 def chain_sequence(pdb, chain):
@@ -110,7 +116,112 @@ def fold_cases():
     # alignment passed this gate (af3.cu, SHARED_NESTED)
     # the MSA and extra stacks at depth (512 + 1024 of 7907 rows)
     out.append(("5caj-msa", [f"--sequence={s5caj}", f"--a3m={a3m}"], [c5caj, "A"]))
+    # --defaults (ColabFold 1.6.3's: 5120 extra rows for model 1, not 1024) - only an alignment deeper than the default
+    # depths can tell it from the default
+    out.append(("5caj-msa-defaults", [f"--sequence={s5caj}", f"--a3m={a3m}", "--defaults"], [c5caj, "A"]))
+    # the other checkpoints: model 2 (a template embedder of its own), model 3 (template-free), a multimer of 5
+    out += [
+        ("5caj-template-model2", [f"--sequence={s5caj}", f"--template={c5caj}:A", "--recycles=0", "--model=model_2_ptm"],
+         [c5caj, "A"]),
+        ("5caj-seq-model3", [f"--sequence={s5caj}", "--recycles=0", "--model=model_3_ptm"], [c5caj, "A"]),
+        ("1brs-multimer-template-model5", [f"--sequence={a}:{d}", "--model=model_5_multimer_v3",
+                                           f"--template={c1brs}:A+D"], [c1brs, "A,D"]),
+        # a SECOND template slot must reach the fold: an unrelated template (6MRR) first, the crystal second - with
+        # the second slot dropped this reads the first alone, 24 A from the crystal; with it, 0.21 A
+        ("5caj-two-slots", [f"--sequence={s5caj}", f"--template={c6mrr}:A@0,{c5caj}:A@0", "--recycles=0"], [c5caj, "A"]),
+    ]
     return out
+
+
+# (name, flags, the sentence the refusal must contain)
+def refusal_cases():
+    t = os.path.join(FIX, "6mrr-crystal.pdb") + ":A@0"
+    return [
+        ("template on model 3", [f"--sequence={SEQ_6MRR}", "--model=model_3_ptm", f"--template={t}"], "no template embedder"),
+        ("a fifth template slot", [f"--sequence={SEQ_6MRR}", f"--template={','.join([t] * 5)}"], "at most four template slots"),
+    ]
+
+
+def multi_arm():
+    """cf-af2 --multi as python/localfold/worker.py's "All 5" starts it (a lane a model: "-", its weights, --warm, its own
+    --serve), with two lanes: model 1 folds 6mrr and model 3 5caj-seq-model3 at the same time, each held to its cold
+    fold (the folds arm's PDB); then a --multi whose second lane cannot start must END (a lane that died used to
+    leave its serve directory unanswered while the first lane kept the process up)."""
+    import shutil
+    import time
+    sys.path.insert(0, os.path.dirname(HERE))
+    from served import compare, split, weights, TOL_RMS, TOL_MAX
+    cases = {c[0]: c for c in fold_cases()}
+    lanes = [("model_1_ptm", "6mrr"), ("model_3_ptm", "5caj-seq-model3")]
+    root = os.path.join(TMP, "multi")
+    shutil.rmtree(root, ignore_errors=True)
+    problems, command = [], [os.path.join(REPO, "cf-af2"), "--multi"]
+    for k, (model, name) in enumerate(lanes):
+        cold = os.path.join(TMP, name + ".pdb")
+        if not os.path.exists(cold):
+            return [f"{name}: no cold fold at {cold} (run the folds arm first)"]
+        w = weights(model)[0]
+        featurise, _ = split(cases[name][1])
+        p = subprocess.run([os.path.join(REPO, "cpp", "featurise", "af2-featurise"), os.path.join(root, name),
+                            f"--weights={w}", *featurise], cwd=REPO, capture_output=True, text=True)
+        if p.returncode:
+            return [f"{name}: featurising failed: {(p.stdout + p.stderr).strip()[-300:]}"]
+        os.makedirs(os.path.join(root, f"jobs-{k}"))
+        command += (["::"] if k else []) + ["-", f"--weights={w}", "--warm=64,8,8,0", f"--serve={os.path.join(root, f'jobs-{k}')}"]
+    log = open(os.path.join(root, "server.log"), "w")
+    proc = subprocess.Popen(command, cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        while open(log.name).read().count(": serving ") < len(lanes):
+            if proc.poll() is not None:
+                return [f"cf-af2 --multi exited: {open(log.name).read()[-400:]}"]
+            time.sleep(0.05)
+        for k, (model, name) in enumerate(lanes):      # (both handed before either is awaited: the lanes fold together)
+            _, fold = split(cases[name][1])
+            job = os.path.join(root, f"jobs-{k}", "000")
+            with open(job + ".tmp", "w") as f:
+                f.write("\n".join([os.path.join(root, name), f"--out={os.path.join(root, name + '.pdb')}",
+                                   *[x for x in fold if not x.startswith("--model=")]]) + "\n")
+            os.rename(job + ".tmp", job + ".job")
+        for k, (model, name) in enumerate(lanes):
+            job = os.path.join(root, f"jobs-{k}", "000")
+            while not os.path.exists(job + ".done"):
+                if proc.poll() is not None:
+                    return problems + [f"cf-af2 --multi died folding {name}: {open(log.name).read()[-400:]}"]
+                time.sleep(0.01)
+            code, out = int(open(job + ".done").read()), os.path.join(root, name + ".pdb")
+            got = compare(os.path.join(TMP, name + ".pdb"), out) if not code and os.path.exists(out) else f"exit {code}"
+            ok = not isinstance(got, str) and got[0] <= TOL_RMS and got[1] <= TOL_MAX
+            print(f"  multi {model:24s} {name:24s} " + (f"against its cold fold: rms {got[0]:.4f} A  max {got[1]:.3f} A  "
+                  + ("ok" if ok else "MOVED") if not isinstance(got, str) else got), flush=True)
+            if not ok:
+                problems.append(f"--multi {model} {name}: {got if isinstance(got, str) else f'rms {got[0]:.3f} A from its cold fold'}")
+    finally:
+        if proc.poll() is None:
+            for k in range(len(lanes)):
+                q = os.path.join(root, f"jobs-{k}", "~quit")
+                with open(q + ".tmp", "w") as f:
+                    f.write("quit\n")
+                os.rename(q + ".tmp", q + ".job")
+            try:
+                proc.wait(60)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        log.close()
+    # a lane that cannot start (its foldMain returns 1: an unknown flag) ends the whole process, nonzero
+    os.makedirs(os.path.join(root, "dead-0")); os.makedirs(os.path.join(root, "dead-1"))
+    try:
+        p = subprocess.run([os.path.join(REPO, "cf-af2"), "--multi", "-", f"--weights={weights('model_1_ptm')[0]}",
+                            f"--serve={os.path.join(root, 'dead-0')}", "::", "-", f"--weights={weights('model_1_ptm')[0]}", "--no-such-flag",
+                            f"--serve={os.path.join(root, 'dead-1')}"], cwd=REPO, capture_output=True, text=True, timeout=120)
+        ok = p.returncode != 0
+        said = (p.stdout + p.stderr).strip().splitlines()[-1:] or [""]
+        print(f"  multi a lane that cannot start ends the process: exit {p.returncode}  {said[0][:100]}  " + ("ok" if ok else "FAILED"))
+    except subprocess.TimeoutExpired:
+        ok = False
+        print("  multi a lane that cannot start: the process was still up after 120 s  FAILED")
+    if not ok:
+        problems.append("--multi with a lane that cannot start did not end")
+    return problems
 
 
 def run_fold(name, inputs, ref):
@@ -208,8 +319,21 @@ def main():
                 print(f"{name + ' ' + arm:24s} atoms {atoms:.2e} (bound {atomBound:.0e})  pair {pair:.2e} (bound "
                       f"{pairBound:.0e})  block 0 {block0:.2e} (bound {block0Bound:.0e})  "
                       f"{passes} pass{'es' if passes > 1 else ''}  {'ok' if ok else 'FAILED'}", flush=True)
+    if not only or "refusals" in only:
+        for name, flags, want in refusal_cases():
+            p = subprocess.run([os.path.join(REPO, "cf-af2"), f"--out={TMP}/refused.pdb", *flags], capture_output=True, text=True)
+            said = p.stdout + p.stderr
+            ok = p.returncode != 0 and want in said
+            failed += not ok
+            print(f"{'refused: ' + name:40s} " + ("ok" if ok else f"FAILED: exit {p.returncode}: {said.strip()[-200:]}"), flush=True)
     if not only or "served" in only:
         failed += served_arm()
+    if (not only or "multi" in only) and not METAL:     # (colabfold-metal's cf-af2 has no --multi)
+        problems = multi_arm()
+        for p in problems:
+            print(f"{'multi':24s} FAILED: {p}", flush=True)
+        print(f"{'multi':24s} " + ("ok" if not problems else f"{len(problems)} problem(s)"), flush=True)
+        failed += len(problems)
     if write:
         json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True)
         print(f"wrote {BASELINE}")
@@ -227,6 +351,8 @@ def served_arm():
     by_model = {}
     for name, inputs, _ in fold_cases():
         model = next((f.split("=", 1)[1] for f in inputs if f.startswith("--model=")), "model_1_ptm")
+        if "--defaults" in inputs:
+            inputs = [f for f in inputs if f != "--defaults"] + DEFAULTS[model]
         by_model.setdefault(model, []).append((name, inputs))
     problems = []
     for model, cases in by_model.items():
