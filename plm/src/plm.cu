@@ -31,8 +31,8 @@ static int run(int argc, char** argv) {
   tokens.push_back(2);
   if (bundle.empty()) {
     if (home.empty()) home = lf::fetch::home();
-    bundle = small || medium ? lf::fetch::bundle(home, small ? "esmc-300m" : "esmc")
-                             : lf::fetch::blob(home, esm2Model ? "esm2" : "esmc");
+    // af3-any-model's int8 towers, all four (the page's int3 ESM-C bundles are 0.38 relRMS from the float model)
+    bundle = lf::fetch::blob(home, esm2Model ? "esm2" : small ? "esmc_300m" : medium ? "esmc_600m" : "esmc");
   }
   const int width = small ? 960 : medium ? 1152 : 2560;
   const int layers = small ? 30 : medium ? 36 : 80;

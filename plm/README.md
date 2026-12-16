@@ -31,9 +31,14 @@ Build with `bash build.sh plm` and pass one protein chain in uppercase (standard
 
 Use `esmc-300m` (960 channels), `esmc-600m` (1152), `esmc-6b` (2560) or `esm2-3b` (2560).
 The file `example_embeddings.npy` contains one FP32 row per residue after final LayerNorm, excluding BOS and EOS.
-Weights are fetched into `~/.cache/localfold` or `--weights-dir=DIR`, or loaded directly with `--bundle=DIR`.
-ESM-C supports `--fast` (default), `--no-fp8` and `--exact`.
-ESM2 uses Chai-1's resident int8 weights in all modes.
+Weights are af3-any-model's int8 towers, fetched into `~/.cache/localfold` or `--weights-dir=DIR`, or loaded
+directly with `--bundle=DIR`. The ESM-C models are the ones ESMFold2 reads: at 300M and 600M biohub's
+`ESMC-300M-1500000` and `ESMC-600M-1500000`, not the public `ESMC-300M`/`ESMC-600M`. Against the float32 models on 6MRR, the
+int8 300M and 600M states are 1.6e-2 relative RMS (per-residue cosine 0.9998 or better); the 6B and ESM2 3B are not
+measured. The ESMFold2-fast folds read LocalFold's int3 ESM-C bundles instead (0.38 at 600M), so their
+`--save-plm-embeddings` is not `cf-plm`'s output unless `cf-plm` is given that bundle.
+`--fast` (default), `--no-fp8` and `--exact` change nothing on these int8 weights, which every mode runs
+as the folds do; they choose ESM-C's arithmetic only with a float `--bundle`.
 
 ## During folding
 
