@@ -1873,7 +1873,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
 inline bool fp8Attn() {
   static const bool on = [] {
 #if LF_FP8_ATTN
-    if (!fp8Tensor()) return false;
+    if (!fp8Mma()) return false;
     cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, flash8<4, 64, 1, 3>));
     return a.ptxVersion >= 89;
 #else

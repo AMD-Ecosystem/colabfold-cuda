@@ -26,7 +26,7 @@ using f8m::XN_SCALE;
 inline bool gridIn8(const std::string& key, const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb,
                     half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap,
                     uint8_t* kv8, uint8_t* vt8, int C, int NQ, size_t wlo = 0, size_t whi = SIZE_MAX) {
-  if (!f8m::on() || LF_FP8_EMULATE || !fp8Tensor() || C != 128 || NQ != 512 || (bias && heads > 16)) return false;
+  if (!f8m::on() || LF_FP8_EMULATE || !fp8Mma() || C != 128 || NQ != 512 || (bias && heads > 16)) return false;
   const int warps = rows >= (size_t)128 * 188 ? 8 : 4;
   if (!fitsSmem(gridIn8Smem(warps))) return false;
   const f8m::W& w = f8m::weight(key + "/qkvg", Wq, C, NQ);
@@ -54,7 +54,7 @@ inline const f8m::W& triTiles8(const std::string& key, const half* wt, int C) {
   CK(cudaStreamSynchronize(STREAM));
   float mx; memcpy(&mx, &hm, 4);
   int k = 0;
-  if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= 448.f) ++k; while (mx * ldexpf(1.f, k) > 448.f) --k; }
+  if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= fp8Max()) ++k; while (mx * ldexpf(1.f, k) > fp8Max()) --k; }
   f8m::W r; r.inv = ldexpf(1.f, -k);
   F8* o = wpool<F8>(n);
   triTiles8K<<<blocks(n), 256, 0, STREAM>>>(wt, o, C, ldexpf(1.f, k));
@@ -66,7 +66,7 @@ inline const f8m::W& triTiles8(const std::string& key, const half* wt, int C) {
 
 // the triangle multiplication's input through triIn8K: AF2's call at C 128 on an FP8 card (a and b e4m3, t2 half); false
 // where it does not apply
-inline bool triIn8Applies(int C) { return f8m::on() && !LF_FP8_EMULATE && fp8Tensor() && C == 128 && fitsSmem(triIn8Smem()); }
+inline bool triIn8Applies(int C) { return f8m::on() && !LF_FP8_EMULATE && fp8Mma() && C == 128 && fitsSmem(triIn8Smem()); }
 // t2: half, or e4m3 (t2e4m3 - half the gate's bytes written here and read by the output kernel, fused256.cuh's T2)
 inline bool triIn8(const std::string& key, const float* pair, const float* mask, const float* lnScale, const float* lnOffset,
                    const half* wt, F8* a, F8* b, void* t2, bool t2e4m3, int n, int np, size_t cs, const float* bias, RectMap rm, int C) {
@@ -83,7 +83,7 @@ inline bool triIn8(const std::string& key, const float* pair, const float* mask,
 inline bool transition8(const std::string& key, float* x, size_t rows, int C, int I, const float* lnS, const float* lnO,
                         const half* W1, const half* W2, const float* b1, const float* b2) {
   constexpr int WM = 8;
-  if (!f8m::on() || LF_FP8_EMULATE || !fp8Tensor() || C != 128 || I % 32 || !fitsSmem(pairTransition8Smem(WM))) return false;
+  if (!f8m::on() || LF_FP8_EMULATE || !fp8Mma() || C != 128 || I % 32 || !fitsSmem(pairTransition8Smem(WM))) return false;
   const f8m::W& w1 = f8m::weight(key + "/w1", W1, C, I);      // [I][C] e4m3: a chunk's 32 rows contiguous
   const f8m::W& w2 = f8m::weight(key + "/w2", W2, I, C);      // [C][I] e4m3: a chunk 32 bytes of each row
   launchPairTransition8(PAIR16, WM, x, lnS, lnO, w1.wt, w2.wt, rows, I, b1, b2, w1.inv / XN_SCALE, w2.inv / f8m::MID_SCALE, STREAM);

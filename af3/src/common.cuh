@@ -1802,7 +1802,10 @@ static __global__ void fp8ProbeK() {}     // (its attributes name the architectu
 inline bool fp8Tensor() {
   static const bool on = [] {
 #if defined(__HIP__)
-    return false;     // (HIP: no FP8 form yet)
+    // (HIP: hipBLASLt's e4m3 GEMMs - MI300's gfx94x in FNUZ, gfx950 and gfx12 in OCP; none on MI200, gfx11 or gfx1151)
+    if (proc().noFp8) return false;
+    int d; hipDeviceProp_t p; CK(cudaGetDevice(&d)); CK(hipGetDeviceProperties(&p, d));
+    return !strncmp(p.gcnArchName, "gfx94", 5) || !strncmp(p.gcnArchName, "gfx950", 6) || !strncmp(p.gcnArchName, "gfx12", 5);
 #else
     if (proc().noFp8 || __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ < 1204) return false;     // (no FP8 mma before CUDA 12.4)
     // (not an older architecture's code run on this card - an A100's build on an L4 - where the FP8 kernels are empty)
@@ -1817,6 +1820,22 @@ inline bool fp8Tensor() {
 #endif
   }();
   return on;
+}
+// The hand-written e4m3 mma.sync kernels (fp8kern.cuh, flash8, fp8msa.cuh's transition8K): an FP8 card's; on AMD GPUs their
+// bodies are compiled out (LF_P8_DEVICE, LF_FP8_DEVICE), and the FP8 forms there are the library's
+inline bool fp8Mma() {
+#if defined(__HIP__)
+  return false;
+#else
+  return fp8Tensor();
+#endif
+}
+// e4m3's largest finite value, which the power-of-two scales fill: 448, or 240 in MI300's FNUZ encoding
+inline float fp8Max() {
+#if defined(__HIP__)
+  if (lfE4m3Fnuz()) return 240.f;
+#endif
+  return 448.f;
 }
 // A Hopper card running code built for sm_90a. Any other build also starts on one, but its wgmma kernels are empty or trap.
 // (The probe's launch bound tells the host which build it is, without a launch)

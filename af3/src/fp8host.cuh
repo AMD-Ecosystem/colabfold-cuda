@@ -29,7 +29,7 @@ __global__ void f8aTriTilesK(const half* __restrict__ wt, F8* __restrict__ out, 
   const int tile = (int)(t / ((size_t)16 * C)), rem = (int)(t % ((size_t)16 * C)), nn = rem / C, k = rem % C;
   out[t] = F8(__half2float(wt[(size_t)tile * C * 16 + (size_t)k * 16 + nn]) * s);
 }
-// the power-of-two scale that fills e4m3's range (448 / max|w| rounded down) of n halves at w, and its inverse
+// the power-of-two scale that fills e4m3's range (fp8Max() / max|w| rounded down) of n halves at w, and its inverse
 inline float scaleOf(const half* w, size_t n, float& inv) {
   unsigned* dm = scratch<unsigned>("f8a.absmax", 1);
   CK(cudaMemsetAsync(dm, 0, 4, STREAM));
@@ -39,7 +39,7 @@ inline float scaleOf(const half* w, size_t n, float& inv) {
   CK(cudaStreamSynchronize(STREAM));
   float mx; memcpy(&mx, &hm, 4);
   int k = 0;
-  if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= 448.f) ++k; while (mx * ldexpf(1.f, k) > 448.f) --k; }
+  if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= fp8Max()) ++k; while (mx * ldexpf(1.f, k) > fp8Max()) --k; }
   inv = ldexpf(1.f, -k);
   return ldexpf(1.f, k);
 }
@@ -72,7 +72,7 @@ inline const E4& triTiles8(const std::string& key, const half* wt, int C) {
   r.wt = o;
   return c[key] = r;
 }
-inline bool on() { return fp8Tensor(); }
+inline bool on() { return fp8Mma(); }
 // the grid attention's LN + q/k/v/gate (and the pair bias) through gridIn8K: gridIn128's call at C 128 and 32-wide heads;
 // false where the form does not apply. qb: the gate's bias, offset as gridInRaw takes it (gateBias - 3 C)
 inline bool gridIn8(const std::string& pre, const std::string& wq, const float* pair, half* out, int n, size_t q0, size_t rows, bool tr,

@@ -40,7 +40,7 @@
 #define CUDA_R_16BF HIP_R_16BF
 #define CUDA_R_16F HIP_R_16F
 #define CUDA_R_32F HIP_R_32F
-#define CUDA_R_8F_E4M3 HIP_R_8F_E4M3
+#define CUDA_R_8F_E4M3 (lfE4m3Fnuz() ? HIP_R_8F_E4M3_FNUZ : HIP_R_8F_E4M3)
 #define cublasCreate hipblasCreate
 #define cublasDestroy hipblasDestroy
 #define cublasGemmEx hipblasGemmEx
@@ -234,14 +234,35 @@ typedef __hip_bfloat162 __nv_bfloat162;
 __host__ __device__ inline __hip_bfloat162 __floats2bfloat162_rn(float a, float b) {
   return __float22bfloat162_rn(make_float2(a, b));
 }
-// e4m3 as NVIDIA stores it (the OCP format), the same type in the host and every device pass: hip_fp8.h's own types
-// differ between passes (gfx942 has only the FNUZ variant), which would give a kernel templated on them two names
+// e4m3 in the encoding the GPU's FP8 instructions and hipBLASLt take: FNUZ on gfx94x (MI300: largest 240, bias 8, one
+// NaN), OCP (NVIDIA's: largest 448) on gfx950 and gfx12. One storage type in the host and every device pass (hip_fp8.h's
+// own types differ between passes, which would give a kernel templated on them two names); a device pass converts in
+// its target's encoding, the host pass in the running GPU's (lfE4m3Fnuz)
+#if !defined(__HIPCC_RTC__)
+inline bool lfE4m3Fnuz() {
+  static const bool fnuz = [] {
+    int d = 0; hipDeviceProp_t p;
+    if (hipGetDevice(&d) != hipSuccess || hipGetDeviceProperties(&p, d) != hipSuccess) return false;
+    return strncmp(p.gcnArchName, "gfx94", 5) == 0;
+  }();
+  return fnuz;
+}
+#endif
+#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__)
+#define LF_E4M3 __HIP_E4M3_FNUZ
+#else
+#define LF_E4M3 __HIP_E4M3
+#endif
+#else
+#define LF_E4M3 (lfE4m3Fnuz() ? __HIP_E4M3_FNUZ : __HIP_E4M3)
+#endif
 typedef unsigned char __nv_fp8_storage_t;
 typedef unsigned short __nv_fp8x2_storage_t;
 enum __nv_saturation_t { __NV_NOSAT = 0, __NV_SATFINITE = 1 };
 enum __nv_fp8_interpretation_t { __NV_E4M3 = 0, __NV_E5M2 = 1 };
 __host__ __device__ inline __nv_fp8_storage_t __nv_cvt_float_to_fp8(float x, __nv_saturation_t, __nv_fp8_interpretation_t) {
-  return __hip_cvt_float_to_fp8(x, __HIP_SATFINITE, __HIP_E4M3);
+  return __hip_cvt_float_to_fp8(x, __HIP_SATFINITE, LF_E4M3);
 }
 __host__ __device__ inline __nv_fp8x2_storage_t __nv_cvt_float2_to_fp8x2(float2 x, __nv_saturation_t s,
                                                                           __nv_fp8_interpretation_t i) {
@@ -256,15 +277,15 @@ struct __nv_fp8_e4m3 {
   __nv_fp8_storage_t __x;
   __nv_fp8_e4m3() = default;
   __host__ __device__ explicit __nv_fp8_e4m3(float f) : __x(__nv_cvt_float_to_fp8(f, __NV_SATFINITE, __NV_E4M3)) {}
-  __host__ __device__ explicit operator float() const { return __half2float(__half(__hip_cvt_fp8_to_halfraw(__x, __HIP_E4M3))); }
+  __host__ __device__ explicit operator float() const { return __half2float(__half(__hip_cvt_fp8_to_halfraw(__x, LF_E4M3))); }
 };
 struct __nv_fp8x2_e4m3 {
   __nv_fp8x2_storage_t __x;
   __nv_fp8x2_e4m3() = default;
   __host__ __device__ explicit __nv_fp8x2_e4m3(float2 f) : __x(__nv_cvt_float2_to_fp8x2(f, __NV_SATFINITE, __NV_E4M3)) {}
   __host__ __device__ explicit operator float2() const {
-    return make_float2(__half2float(__half(__hip_cvt_fp8_to_halfraw((__nv_fp8_storage_t)(__x & 0xff), __HIP_E4M3))),
-                       __half2float(__half(__hip_cvt_fp8_to_halfraw((__nv_fp8_storage_t)(__x >> 8), __HIP_E4M3))));
+    return make_float2(__half2float(__half(__hip_cvt_fp8_to_halfraw((__nv_fp8_storage_t)(__x & 0xff), LF_E4M3))),
+                       __half2float(__half(__hip_cvt_fp8_to_halfraw((__nv_fp8_storage_t)(__x >> 8), LF_E4M3))));
   }
 };
 
