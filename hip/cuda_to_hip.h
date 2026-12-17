@@ -260,7 +260,11 @@ inline bool lfE4m3Fnuz() {
 // the f32 GEMMs leave hipBLASLt: rocBLAS reads the variable when a handle is made, so on an RDNA4 card (gfx120x, where
 // this was seen) every handle gets a twin made with it off, on the same stream, workspace and math mode, and the f32
 // entry points (the Sgemm forms, and GemmEx with f32 inputs) run on the twin. An environment that sets the variable
-// itself is left as it says, with no twin
+// itself is left as it says, with no twin. The handle and its twin are made under one lock, so a handle of one thread
+// is never created inside another thread's window with the variable at 0 (a --multi lane's handle made then would
+// run every GEMM on rocBLAS's kernels for the process's life); the toggle is still visible to any other thread that
+// reads the environment at that instant, which no public rocBLAS or hipBLAS API avoids (the variable is the only
+// per-handle switch)
 inline std::mutex& lfBlasMutex() { static std::mutex m; return m; }
 inline std::vector<std::pair<hipblasHandle_t, hipblasHandle_t>>& lfBlasTwins() {
   static std::vector<std::pair<hipblasHandle_t, hipblasHandle_t>> v;
@@ -277,9 +281,10 @@ inline hipblasStatus_t lfBlasCreate(hipblasHandle_t* h) {
     return getenv("ROCBLAS_USE_HIPBLASLT") == nullptr && hipGetDevice(&d) == hipSuccess &&
            hipGetDeviceProperties(&p, d) == hipSuccess && strncmp(p.gcnArchName, "gfx120", 6) == 0;
   }();
-  hipblasStatus_t st = hipblasCreate(h);
-  if (st != HIPBLAS_STATUS_SUCCESS || !split) return st;
+  if (!split) return hipblasCreate(h);
   std::lock_guard<std::mutex> lock(lfBlasMutex());
+  hipblasStatus_t st = hipblasCreate(h);
+  if (st != HIPBLAS_STATUS_SUCCESS) return st;
   hipblasHandle_t twin = nullptr;
   setenv("ROCBLAS_USE_HIPBLASLT", "0", 1);
   st = hipblasCreate(&twin);
