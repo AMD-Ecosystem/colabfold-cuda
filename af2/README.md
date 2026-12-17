@@ -65,6 +65,12 @@ carries any of them is refused by name rather than folded without it, and so are
   another MMseqs2 server instead (your own).
 - `--a3m=<a.a3m>[,<b.a3m>]` - one alignment per chain (one file for a single chain); `--paired-a3m=` gives a
   complex's paired rows.
+- `--pair-by=species` (or `taxid`) - pair a complex's per-chain alignments as AlphaFold-Multimer does, by organism:
+  each row labelled by the UniProt mnemonic ending `RepID=` in a UniRef100 header (`taxid`: that header's `TaxID=`,
+  stricter, since mnemonics such as `9CETA` are groups of organisms), then AlphaFold-Multimer 2.3's pairing,
+  deduplication and 2,048-row crop. The rows are written beside the input as `pair.<n>.paired.a3m` and
+  `pair.<n>.unpaired.a3m`. Rows with equal similarity to the query keep their alignment order, where AlphaFold's
+  quicksort leaves that order to numpy and the CPU.
 - `--max-msa=512`, `--max-extra=1024` - the number of cluster centres and extra rows; `--seed=N` seeds which rows
   are sampled (default: the first of the job's `modelSeeds`, else 0).
 

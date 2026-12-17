@@ -31,6 +31,7 @@ time into `~/.cache/localfold/af3am-bioemu2`, or under `--weights-dir=<dir>`. `.
 |---|---|
 | `--job=<json>` / `--sequence=A:B` | an AlphaFold 3 job (protein, RNA, DNA, CCD and SMILES ligands, modified residues, declared bonds, inline MSAs), or protein chains joined by `:` |
 | `--a3m=<a.a3m>[,<b.a3m>]`, `--paired-a3m=<...>` | an alignment, merged over the protein chains or one a chain, and the paired rows of a complex |
+| `--pair-by=species\|taxid` | pair one `--a3m` a chain by organism, as AlphaFold-Multimer does (cf-af2's README) |
 | `--ccd=<components.cif>`, `--ccd-dir=<dir>` | read CCD components from a local dictionary; where components fetched from the RCSB are cached |
 
 There are no templates and no alignment search: bring an alignment with `--a3m` or inside the job.
