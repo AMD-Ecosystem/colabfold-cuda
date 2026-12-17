@@ -13,7 +13,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <type_traits>
+#include <utility>
+#include <vector>
 #endif
 
 // ---------------------------------------------------------------- runtime, hipBLAS and hipBLASLt: one name for one
@@ -43,9 +46,9 @@
 #define CUDA_R_32F HIP_R_32F
 #define CUDA_R_8F_E4M3 (lfE4m3Fnuz() ? HIP_R_8F_E4M3_FNUZ : HIP_R_8F_E4M3)
 #define cublasCreate lfBlasCreate
-#define cublasDestroy hipblasDestroy
-#define cublasGemmEx hipblasGemmEx
-#define cublasGemmStridedBatchedEx hipblasGemmStridedBatchedEx
+#define cublasDestroy lfBlasDestroy
+#define cublasGemmEx lfBlasGemmEx
+#define cublasGemmStridedBatchedEx lfBlasGemmStridedBatchedEx
 #define cublasHandle_t hipblasHandle_t
 #define cublasLtCreate hipblasLtCreate
 #define cublasLtEpilogue_t hipblasLtEpilogue_t
@@ -65,11 +68,11 @@
 #define cublasLtMatrixLayoutSetAttribute hipblasLtMatrixLayoutSetAttribute
 #define cublasLtMatrixLayout_t hipblasLtMatrixLayout_t
 #define cublasOperation_t hipblasOperation_t
-#define cublasSetMathMode hipblasSetMathMode
-#define cublasSetStream hipblasSetStream
-#define cublasSetWorkspace hipblasSetWorkspace
-#define cublasSgemm hipblasSgemm
-#define cublasSgemmStridedBatched hipblasSgemmStridedBatched
+#define cublasSetMathMode lfBlasSetMathMode
+#define cublasSetStream lfBlasSetStream
+#define cublasSetWorkspace lfBlasSetWorkspace
+#define cublasSgemm lfBlasSgemm
+#define cublasSgemmStridedBatched lfBlasSgemmStridedBatched
 #define cublasSscal hipblasSscal
 #define cublasStatus_t hipblasStatus_t
 #define cudaDataType hipDataType
@@ -252,20 +255,70 @@ inline bool lfE4m3Fnuz() {
 // solution; hipBLASLt 1.3's f32 heuristic on gfx12 ranks several solutions equal and returns a different first one from
 // one process to the next, so two folds of one input run different kernels (each deterministic, their sums rounded in
 // another order) and differ in the last bits, which a chaotic input makes gross (AF3's kitchen-sink job: 5 A apart,
-// where rocBLAS's own gfx12 kernels gave the same bits four times in four). Those kernels cost about the same here
-// (the trunk faster, the diffusion slower), so an RDNA4 card (gfx120x, where this was seen) keeps them unless the
-// environment says otherwise. Set before the first handle is made, which is early enough: hipBLASLt's log then
-// records no call
+// where rocBLAS's own gfx12 kernels gave the same bits four times in four). The f16 heuristics return the same first
+// solution every time, and rocBLAS's own gfx12 f16 kernels run a deep MSA's trunk 4x slower than hipBLASLt's, so only
+// the f32 GEMMs leave hipBLASLt: rocBLAS reads the variable when a handle is made, so on an RDNA4 card (gfx120x, where
+// this was seen) every handle gets a twin made with it off, on the same stream, workspace and math mode, and the f32
+// entry points (the Sgemm forms, and GemmEx with f32 inputs) run on the twin. An environment that sets the variable
+// itself is left as it says, with no twin
+inline std::mutex& lfBlasMutex() { static std::mutex m; return m; }
+inline std::vector<std::pair<hipblasHandle_t, hipblasHandle_t>>& lfBlasTwins() {
+  static std::vector<std::pair<hipblasHandle_t, hipblasHandle_t>> v;
+  return v;
+}
+inline hipblasHandle_t lfBlasF32(hipblasHandle_t h) {
+  std::lock_guard<std::mutex> lock(lfBlasMutex());
+  for (auto& t : lfBlasTwins()) if (t.first == h) return t.second;
+  return h;
+}
 inline hipblasStatus_t lfBlasCreate(hipblasHandle_t* h) {
-  static const bool once = [] {
+  static const bool split = [] {
     int d = 0; hipDeviceProp_t p;
-    if (hipGetDevice(&d) == hipSuccess && hipGetDeviceProperties(&p, d) == hipSuccess &&
-        strncmp(p.gcnArchName, "gfx120", 6) == 0)
-      setenv("ROCBLAS_USE_HIPBLASLT", "0", 0);
-    return true;
+    return getenv("ROCBLAS_USE_HIPBLASLT") == nullptr && hipGetDevice(&d) == hipSuccess &&
+           hipGetDeviceProperties(&p, d) == hipSuccess && strncmp(p.gcnArchName, "gfx120", 6) == 0;
   }();
-  (void)once;
-  return hipblasCreate(h);
+  hipblasStatus_t st = hipblasCreate(h);
+  if (st != HIPBLAS_STATUS_SUCCESS || !split) return st;
+  std::lock_guard<std::mutex> lock(lfBlasMutex());
+  hipblasHandle_t twin = nullptr;
+  setenv("ROCBLAS_USE_HIPBLASLT", "0", 1);
+  st = hipblasCreate(&twin);
+  unsetenv("ROCBLAS_USE_HIPBLASLT");
+  if (st == HIPBLAS_STATUS_SUCCESS) lfBlasTwins().push_back({*h, twin});
+  return st;
+}
+inline hipblasStatus_t lfBlasDestroy(hipblasHandle_t h) {
+  hipblasHandle_t twin = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(lfBlasMutex());
+    auto& v = lfBlasTwins();
+    for (auto it = v.begin(); it != v.end(); ++it) if (it->first == h) { twin = it->second; v.erase(it); break; }
+  }
+  if (twin) hipblasDestroy(twin);
+  return hipblasDestroy(h);
+}
+template <class F, class... A> inline hipblasStatus_t lfBlasBoth(F f, hipblasHandle_t h, A... a) {
+  hipblasHandle_t twin = lfBlasF32(h);
+  if (twin != h) { hipblasStatus_t st = f(twin, a...); if (st != HIPBLAS_STATUS_SUCCESS) return st; }
+  return f(h, a...);
+}
+inline hipblasStatus_t lfBlasSetStream(hipblasHandle_t h, hipStream_t s) { return lfBlasBoth(hipblasSetStream, h, s); }
+inline hipblasStatus_t lfBlasSetWorkspace(hipblasHandle_t h, void* p, size_t n) { return lfBlasBoth(hipblasSetWorkspace, h, p, n); }
+inline hipblasStatus_t lfBlasSetMathMode(hipblasHandle_t h, hipblasMath_t m) { return lfBlasBoth(hipblasSetMathMode, h, m); }
+template <class... A> inline hipblasStatus_t lfBlasSgemm(hipblasHandle_t h, A... a) { return hipblasSgemm(lfBlasF32(h), a...); }
+template <class... A> inline hipblasStatus_t lfBlasSgemmStridedBatched(hipblasHandle_t h, A... a) {
+  return hipblasSgemmStridedBatched(lfBlasF32(h), a...);
+}
+template <class... A> inline hipblasStatus_t lfBlasGemmEx(hipblasHandle_t h, hipblasOperation_t ta, hipblasOperation_t tb,
+                                                           int m, int n, int k, const void* alpha, const void* a,
+                                                           hipDataType at, A... rest) {
+  return hipblasGemmEx(at == HIP_R_32F ? lfBlasF32(h) : h, ta, tb, m, n, k, alpha, a, at, rest...);
+}
+template <class... A> inline hipblasStatus_t lfBlasGemmStridedBatchedEx(hipblasHandle_t h, hipblasOperation_t ta,
+                                                                         hipblasOperation_t tb, int m, int n, int k,
+                                                                         const void* alpha, const void* a, hipDataType at,
+                                                                         A... rest) {
+  return hipblasGemmStridedBatchedEx(at == HIP_R_32F ? lfBlasF32(h) : h, ta, tb, m, n, k, alpha, a, at, rest...);
 }
 #endif
 #if defined(__HIP_DEVICE_COMPILE__)
