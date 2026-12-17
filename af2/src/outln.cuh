@@ -15,6 +15,7 @@
 // 101.8 -> 93.4 ms over the fold's 384 calls against the f32-staged form (three blocks an SM), byte-identical.
 #pragma once
 #include "dropout.cuh"
+#include "../../af3/src/arch.cuh"
 constexpr float OLN_F8_SCALE = 16.f;      // (= f8m::XN_SCALE, fp8msa.cuh, which includes nothing of this file)
 namespace oln {
 constexpr int C = 256, R = 64, KC = 32, LDA = KC, LDW = C, LDV = C + 8, NTH = 256;
@@ -37,7 +38,7 @@ __device__ __forceinline__ int swA(int r, int c) { return r * LDA + (c ^ (((r >>
 __device__ __forceinline__ int swW(int k, int c) { return k * LDW + (c ^ ((k & 7) << 3)); }
 }
 __device__ __forceinline__ void mma16816bf(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])

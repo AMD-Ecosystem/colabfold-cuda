@@ -1,5 +1,6 @@
 // Shared infrastructure: the exported model file, device weights, scratch, cuBLAS.
 #pragma once
+#include "arch.cuh"     // LF_CUDA_ARCH
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -197,6 +198,19 @@ struct Calls {
 inline const Calls& calls() {
   static const Calls c = [] {   // (process-wide and read-only: the driver's entry points, resolved once)
     Calls v{};
+#if defined(__HIP__)     // (HIP: the same calls are the runtime's own)
+    v.reserve = [](CUdeviceptr* p, size_t s, size_t a, CUdeviceptr at, unsigned long long f) {
+      return hipMemAddressReserve((void**)p, s, a, (void*)at, f); };
+    v.addrFree = [](CUdeviceptr p, size_t s) { return hipMemAddressFree((void*)p, s); };
+    v.create = [](CUmemGenericAllocationHandle* h, size_t s, const CUmemAllocationProp* pr, unsigned long long f) {
+      return hipMemCreate(h, s, pr, f); };
+    v.release = [](CUmemGenericAllocationHandle h) { return hipMemRelease(h); };
+    v.map = [](CUdeviceptr p, size_t s, size_t o, CUmemGenericAllocationHandle h, unsigned long long f) {
+      return hipMemMap((void*)p, s, o, h, f); };
+    v.unmap = [](CUdeviceptr p, size_t s) { return hipMemUnmap((void*)p, s); };
+    v.access = [](CUdeviceptr p, size_t s, const CUmemAccessDesc* d, size_t n) { return hipMemSetAccess((void*)p, s, d, n); };
+    return v;
+#endif
     auto get = [](const char* name, void** fn) {
       cudaDriverEntryPointQueryResult q;
 #if CUDART_VERSION >= 12050
@@ -1770,6 +1784,9 @@ inline void unparkFromHost(float*& dev, size_t bytes) {
 #include <cuda_fp8.h>
 // The device's compute capability (major * 10 + minor), which every host-side choice of kernel family reads
 inline int ccOf() {
+#if defined(__HIP__)
+  return 70;     // (HIP: an AMD GPU reports its gfx version here; its device code is built on the Volta paths, LF_CUDA_ARCH)
+#endif
   static const int cc = [] {
     int d, ma, mi; CK(cudaGetDevice(&d));
     CK(cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d)); CK(cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d));
@@ -1784,6 +1801,9 @@ static __global__ void fp8ProbeK() {}     // (its attributes name the architectu
 // in every port asks this (af2's emulated one asks proc().noFp8 too)
 inline bool fp8Tensor() {
   static const bool on = [] {
+#if defined(__HIP__)
+    return false;     // (HIP: no FP8 form yet)
+#else
     if (proc().noFp8 || __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ < 1204) return false;     // (no FP8 mma before CUDA 12.4)
     // (not an older architecture's code run on this card - an A100's build on an L4 - where the FP8 kernels are empty)
     cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK));
@@ -1794,6 +1814,7 @@ inline bool fp8Tensor() {
     // against flashGrid2R's 714, the e4m3 pair transition and triangle input 117 ms more, the e4m3 contraction's 43 ms
     // gain not enough), AF2 3.39 -> 2.77 s, ESMFold2's trunk 1.44 -> 1.41 s
     return ccOf() >= 89 && ccOf() != 90;
+#endif
   }();
   return on;
 }
@@ -1811,6 +1832,9 @@ inline bool hopperKernels() {
 }
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {
+#if defined(__HIP__)
+  return false;     // (HIP: the Volta paths, LF_CUDA_ARCH)
+#endif
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();
   return on;
 }
@@ -2677,7 +2701,7 @@ __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + __expf(-x))
 // (~4e-3 relative). The transition, triangle-input and triangle-output kernels' sigmoids (ncu: 11-18% of
 // their stall samples); a 5CAJ fold moves 0.006 A rms
 __device__ __forceinline__ float sigmH(float x) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750                     // (Volta: no tanh.approx)
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 750                     // (Volta: no tanh.approx)
   return 1.f / (1.f + __expf(-x));
 #else
   float t; asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * x)); return fmaf(0.5f, t, 0.5f);

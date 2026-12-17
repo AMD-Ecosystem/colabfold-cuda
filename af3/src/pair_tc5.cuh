@@ -10,6 +10,16 @@
 // kv8, the bias heads f16 (x log2 e) into [h][i][stride].
 #pragma once
 #include "flash_tc5.cuh"
+#if defined(__HIP__)     // (AMD GPUs: never taken, as flash_tc5.cuh)
+namespace ptc {
+using tc5a::ready;
+template <class... A> inline bool gridInTcRun(A&&...) { return false; }
+template <class... A> inline bool triInTcRun(A&&...) { return false; }
+template <class... A> inline bool transTcRun(A&&...) { return false; }
+template <class... A> inline bool gridOutTcRun(A&&...) { return false; }
+template <class... A> inline bool triOutTcRun(A&&...) { return false; }
+}  // namespace ptc
+#else
 
 
 namespace ptc {
@@ -1162,3 +1172,4 @@ inline bool triOutTcRun(bool pair16, const __nv_bfloat16* prod, const float* cnS
   return true;
 }
 }  // namespace ptc
+#endif

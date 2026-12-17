@@ -29,7 +29,7 @@ __global__ void identityRigidK(float* r, int L) {
   x[0] = x[4] = x[8] = 1;
 }
 // IPA logits -> attention weights, a warp a (query, head): logits[q, k, h] then softmax over k
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 800
 __global__ void __launch_bounds__(256, 3)
 #else
 __global__ void __launch_bounds__(256, 4)

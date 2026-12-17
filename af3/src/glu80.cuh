@@ -13,6 +13,7 @@
 // STAGES in shared memory, mma.sync m16n8k16 bf16.
 #pragma once
 #include <cuda_bf16.h>
+#include "arch.cuh"
 
 namespace glu80 {
 constexpr int BM = 128, BN = 128, BK = 32, LDS = BK + 8, NTHR = 256, STAGES = 4;
@@ -24,7 +25,7 @@ G80_DEVI uint32_t su32(const void* p) { return (uint32_t)__cvta_generic_to_share
 // 🔴 cp.async IS sm_80's: the helpers are guarded like flash.cuh's, or every build that includes this file for a T4
 // (sm_75 - the wheel, Colab's T4) dies in ptxas. glu80::use() never launches this kernel below cc 8, so the T4 branch
 // traps rather than emulating.
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
 G80_DEVI void cp16(uint32_t dst, const void* src, bool valid) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(valid ? 16 : 0) : "memory");
 }
@@ -36,12 +37,12 @@ G80_DEVI void cp_commit() {}
 template <int N> G80_DEVI void cp_wait() {}
 #endif
 G80_DEVI void ldsm4(uint32_t (&r)[4], uint32_t a) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH >= 750
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
 #endif
 }
 G80_DEVI void mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH >= 800
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #else

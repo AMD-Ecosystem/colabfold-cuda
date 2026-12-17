@@ -14,6 +14,13 @@
 #include <array>
 #include <cstdint>
 #include <cuda.h>      // CUtensorMap (the encoder is reached through the runtime: no -lcuda)
+#if defined(__HIP__)     // (AMD GPUs have no tcgen05 or TMA: never ready, and the callers take their generic kernels)
+namespace tc5a {
+inline bool ready() { return false; }
+template <class... A> inline void flashTcRun(A&&...) {}
+template <class... A> inline void flashTcHRun(A&&...) {}
+}  // namespace tc5a
+#else
 
 namespace tc5a {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
@@ -962,3 +969,4 @@ inline void flashTcHRun(const half* qkvg, const half* bias, int stride, half* ou
   CK(cudaGetLastError());
 }
 }  // namespace tc5a
+#endif

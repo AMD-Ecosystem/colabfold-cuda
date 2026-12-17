@@ -209,7 +209,7 @@ template <int C, class TA, bool TR = false>
 __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, const float* __restrict__ pair,
     const float* __restrict__ mask, const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b,
     half* __restrict__ t2, int n, int np, size_t cs) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 890
   if constexpr (sizeof(TA) == 1) return;
 #endif
   constexpr int KC = C / 32, NAB = C / 32, NT = NAB + C / 128, LDT = sizeof(TA) == 1 ? 80 : 72;

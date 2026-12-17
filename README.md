@@ -73,6 +73,11 @@ bash build.sh bioemu2 rfd4p msap    # the others, by name, when you want them
 - It rebuilds only what changed, so run it again after `git pull`.
 - To build for other GPUs, or on a machine without one: `bash build.sh --archs="75 80 89"` (compute capabilities).
 - The featurisers alone (no GPU, no CUDA toolkit): `bash build.sh featurise`.
+- AMD GPUs (ROCm): `cf-af2` and `cf-af3` build with `hipcc` in place of `nvcc`. Install ROCm's Python wheels into a
+  virtual environment (`pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ "rocm[libraries,devel]"`,
+  then `rocm-sdk init`) so that `hipcc` is on the PATH, and run `bash build.sh af2 af3`: with `hipcc` and no `nvcc`
+  it compiles for the GPU `offload-arch` reports (`--archs="gfx942 gfx1100"` names others, `--rocm-path=<dir>` a ROCm
+  elsewhere). The FP8 paths and `--profile` are not available there yet.
 - On Google Colab, `bash colab_setup.sh --accept-model-terms=alphafold3` builds `cf-af3`, `cf-af2` and `cf-ef2` and
   fetches their weights in one step. The flag accepts AlphaFold 3's terms (below): without it the build completes
   but the script stops, with an error, at AlphaFold 3's weights.

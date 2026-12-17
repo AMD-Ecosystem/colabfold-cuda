@@ -24,7 +24,7 @@ inline LF_TLS bool MASK_ALL_ONES = false;
 // warp shuffles (each thread gathers its two rows of A from its own quad and its two columns of B from the quads that
 // hold them, f32 sums) - the same fragments and results as the instruction, without the tensor cores. Not inlined:
 // a call each, where inlined into the unrolled kernels the device code grew ~50x and cicc ran past 35 minutes
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 750
 __device__ __noinline__ void mma1688Emu(float* acc, uint32_t a0, uint32_t a1, uint32_t b) {
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
 #pragma unroll
@@ -46,12 +46,12 @@ __device__ __noinline__ void mma1688hEmu(uint32_t* d, uint32_t a0, uint32_t a1, 
 }
 #endif
 __device__ __forceinline__ void mma16816(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#elif __CUDA_ARCH__ < 750
+#elif LF_CUDA_ARCH < 750
   mma1688Emu(d, a[0], a[1], b0); mma1688Emu(d, a[2], a[3], b1);
 #else
   asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
@@ -64,7 +64,7 @@ __device__ __forceinline__ void mma16816(float* d, const uint32_t* a, uint32_t b
 }
 // row sums only (column 0 of m16n8k16): columns 1..7 are identical when B is all ones, so d1 and d3 need not live across tiles
 __device__ __forceinline__ void mma16816_lsum(float& d0, float& d2, const uint32_t* a, uint32_t b0, uint32_t b1) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
   float d1, d3;
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,0f00000000,%2,0f00000000};"
@@ -78,10 +78,10 @@ __device__ __forceinline__ void mma16816_lsum(float& d0, float& d2, const uint32
 }
 // the same with an f16 accumulator (two half2 registers: row g, row g + 8) - flashGrid2R's scores
 __device__ __forceinline__ void mma16816h(uint32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
                : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#elif __CUDA_ARCH__ < 750
+#elif LF_CUDA_ARCH < 750
   mma1688hEmu(d, a[0], a[1], b0); mma1688hEmu(d, a[2], a[3], b1);
 #else
   asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};"
@@ -92,7 +92,7 @@ __device__ __forceinline__ void mma16816h(uint32_t* d, const uint32_t* a, uint32
 }
 // m16n8k8 with an f16 accumulator (an 8-wide head's Q K^T)
 __device__ __forceinline__ void mma1688h(uint32_t* d, uint32_t a0, uint32_t a1, uint32_t b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 750
   mma1688hEmu(d, a0, a1, b);
 #else
   asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};"
@@ -110,7 +110,7 @@ __device__ __forceinline__ uint32_t pack2(float lo, float hi) {
 // barrier that makes the tile it reads complete - a race that a neighbouring plain shared load had been
 // pinning in place (found when a form of the grid kernel without its bias loads came out nondeterministic)
 __device__ __forceinline__ void cpAsync16(void* dst, const void* src, bool valid) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
   uint32_t d = (uint32_t)__cvta_generic_to_shared(dst);
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(d), "l"(src), "r"(valid ? 16 : 0) : "memory");
 #else
@@ -120,22 +120,22 @@ __device__ __forceinline__ void cpAsync16(void* dst, const void* src, bool valid
 // sm_75 has no cp.async: cpAsync16 there is a load and a store, so a kernel "prefetching" its next stage
 // blocks on it right where it meant to overlap. A kernel that cares loads the next stage into registers
 // before its compute (RegStage::load) and stores it into the idle stage after (store) - LF_REG_STAGES
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 800
 #define LF_REG_STAGES 1
 #else
 #define LF_REG_STAGES 0
 #endif
 // LF_SM_SMEM: the shared memory one SM holds on the architecture this pass compiles for (CUDA's table of compute
 // capabilities); 0 in the host pass, which does not read __launch_bounds__
-#if !defined(__CUDA_ARCH__)
+#if !defined(LF_CUDA_ARCH)
 #define LF_SM_SMEM 0
-#elif __CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 870
+#elif LF_CUDA_ARCH == 800 || LF_CUDA_ARCH == 870
 #define LF_SM_SMEM (164 << 10)
-#elif __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030
+#elif LF_CUDA_ARCH == 900 || LF_CUDA_ARCH == 1000 || LF_CUDA_ARCH == 1030
 #define LF_SM_SMEM (228 << 10)
-#elif __CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 720
+#elif LF_CUDA_ARCH == 700 || LF_CUDA_ARCH == 720
 #define LF_SM_SMEM (96 << 10)
-#elif __CUDA_ARCH__ == 750
+#elif LF_CUDA_ARCH == 750
 #define LF_SM_SMEM (64 << 10)
 #else                                                    // 86, 89, 120, 121
 #define LF_SM_SMEM (100 << 10)
@@ -154,22 +154,26 @@ template <int N> struct RegStage {
   __device__ __forceinline__ void store(int i, void* dst) const { *reinterpret_cast<uint4*>(dst) = v[i]; }
 };
 __device__ __forceinline__ void cpCommit() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
   asm volatile("cp.async.commit_group;" ::: "memory");
 #endif
 }
 template <int N> __device__ __forceinline__ void cpWait() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
   asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
 #endif
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 750
 __device__ __noinline__ void ldsm2Emu(uint32_t* r, uint32_t a) {
   const int lane = threadIdx.x & 31;
 #pragma unroll
   for (int m = 0; m < 2; ++m) {
     uint32_t row = __shfl_sync(~0u, a, 8 * m + (lane >> 2)) + (lane & 3) * 4;
+#if defined(__HIP__)
+    r[m] = *(const __attribute__((address_space(3))) uint32_t*)(size_t)row;
+#else
     asm volatile("ld.shared.b32 %0, [%1];" : "=r"(r[m]) : "r"(row) : "memory");
+#endif
   }
 }
 __device__ __noinline__ void ldsm4Emu(uint32_t* r, uint32_t a) {
@@ -177,7 +181,11 @@ __device__ __noinline__ void ldsm4Emu(uint32_t* r, uint32_t a) {
 #pragma unroll
   for (int m = 0; m < 4; ++m) {
     uint32_t row = __shfl_sync(~0u, a, 8 * m + (lane >> 2)) + (lane & 3) * 4;
+#if defined(__HIP__)
+    r[m] = *(const __attribute__((address_space(3))) uint32_t*)(size_t)row;
+#else
     asm volatile("ld.shared.b32 %0, [%1];" : "=r"(r[m]) : "r"(row) : "memory");
+#endif
   }
 }
 __device__ __noinline__ void ldsm4tEmu(uint32_t* r, uint32_t a) {
@@ -187,8 +195,13 @@ __device__ __noinline__ void ldsm4tEmu(uint32_t* r, uint32_t a) {
     uint32_t r0 = __shfl_sync(~0u, a, 8 * m + 2 * (lane & 3)) + (lane >> 2) * 2;
     uint32_t r1 = __shfl_sync(~0u, a, 8 * m + 2 * (lane & 3) + 1) + (lane >> 2) * 2;
     unsigned short lo, hi;
+#if defined(__HIP__)
+    lo = *(const __attribute__((address_space(3))) unsigned short*)(size_t)r0;
+    hi = *(const __attribute__((address_space(3))) unsigned short*)(size_t)r1;
+#else
     asm volatile("ld.shared.b16 %0, [%1];" : "=h"(lo) : "r"(r0) : "memory");
     asm volatile("ld.shared.b16 %0, [%1];" : "=h"(hi) : "r"(r1) : "memory");
+#endif
     r[m] = (uint32_t)lo | ((uint32_t)hi << 16);
   }
 }
@@ -197,7 +210,7 @@ __device__ __noinline__ void ldsm4tEmu(uint32_t* r, uint32_t a) {
 // 16-bit loads from consecutive rows - giving each thread the registers ldmatrix gives it)
 __device__ __forceinline__ void ldsm2(uint32_t* r, const void* p) {
   uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 750
   ldsm2Emu(r, a);
 #else
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
@@ -206,7 +219,7 @@ __device__ __forceinline__ void ldsm2(uint32_t* r, const void* p) {
 }
 __device__ __forceinline__ void ldsm4(uint32_t* r, const void* p) {
   uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 750
   ldsm4Emu(r, a);
 #else
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
@@ -215,7 +228,7 @@ __device__ __forceinline__ void ldsm4(uint32_t* r, const void* p) {
 }
 __device__ __forceinline__ void ldsm4t(uint32_t* r, const void* p) {
   uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 750
   ldsm4tEmu(r, a);
 #else
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
@@ -240,7 +253,7 @@ template <int D, int WARPS, int BK = FA_BK> __host__ __device__ constexpr size_t
 // last tile masks the keys past n (3-7% of this kernel).
 // (two exponentials in f16 - ONE PTX instruction, TWO SFU ones on sm_80: MUFU.EX2.F16 on each half)
 __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750                     // (Volta: no f16 ex2 - two f32 ones)
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 750                     // (Volta: no f16 ex2 - two f32 ones)
   float2 v = __half22float2(*reinterpret_cast<__half2*>(&x));
   __half2 h = __floats2half2_rn(exp2f(v.x), exp2f(v.y));
   return *reinterpret_cast<uint32_t*>(&h);
@@ -1614,7 +1627,7 @@ template <int D, int WARPS, bool MASKED, int BK = FA_BK, bool REG = false,
 #define LF_FP8_ATTN 0
 #endif
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && LF_FP8_ATTN
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH >= 890 && LF_FP8_ATTN
 #define LF_FP8_DEVICE 1
 #else
 #define LF_FP8_DEVICE 0

@@ -122,7 +122,11 @@ struct AmberPair {
         const int d = j - i;
         if (a.p.w != 0 && a.p.w == b.w) return false;   // (within a disulfide's C-S-S-C: GpuSystem::setup)
         if (NEAR && d <= EXW) { const unsigned long long w = d <= 64 ? a.m.x : a.m.y; if ((w >> ((d - 1) & 63)) & 1ull) return false; }
+#if defined(__HIP__)
+        const float ir = __builtin_amdgcn_rsqf(r2);
+#else
         float ir; asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(ir) : "f"(r2));   // (r2 is never denormal: no fix-up)
+#endif
         const float ir2 = ir * ir, sg = a.p.y + b.y, ep4 = a.p.z * b.z, s2 = sg * sg * ir2, s6 = s2 * s2 * s2;
         const float qq = a.p.x * b.x * ir;
         e = fmaf(ep4, fmaf(s6, s6, -s6), qq); g = fmaf(6.f * ep4, s6 * fmaf(2.f, s6, -1.f), qq) * ir2;

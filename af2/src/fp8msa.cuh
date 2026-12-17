@@ -219,7 +219,7 @@ inline void gemm(const F8* X, const W& w, void* Y, cudaDataType yt, size_t rows,
 // plain ldmatrix over 16-byte pieces - there is no 8-bit ldmatrix.trans), the ReLU'd intermediate e4m3 at MID_SCALE, the
 // second layer accumulated in f32 (in f16 it overflowed: the operands carry their scales, up to 448 each, over 1,024 terms).
 // Half the f16 kernel's shared memory (48 KB a block against 99) and half its MMAs.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && LF_FP8_ATTN
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH >= 890 && LF_FP8_ATTN
 #define LF_T8_DEVICE 1
 #else
 #define LF_T8_DEVICE 0

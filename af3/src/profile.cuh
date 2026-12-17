@@ -3,6 +3,13 @@
 // CUPTI is LOADED when --profile asks for it (dlopen), never linked: a fold needs no CUPTI, and a prebuilt binary
 // (the wheel) must not depend on a library only the profiler reads.
 #pragma once
+#if defined(__HIP__)     // (AMD GPUs: no CUPTI; --profile is refused)
+namespace prof {
+inline void init() { fprintf(stderr, "--profile needs CUPTI: not available on AMD GPUs\n"); lfExit(1); }
+inline void start() {}
+inline void stop(int = 25) {}
+}  // namespace prof
+#else
 #include <cupti.h>
 #include <cxxabi.h>
 #include <dlfcn.h>
@@ -70,3 +77,4 @@ inline void stop(int top = 25) {
            rows[i].second.second, rows[i].first.substr(0, 90).c_str());
 }
 }  // namespace prof
+#endif

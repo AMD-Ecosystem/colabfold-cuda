@@ -8,6 +8,7 @@
 // of the ports' headers. Measured on a Colab RTX PRO 6000 (dev/af2.md, dev/af3.md).
 #pragma once
 #include <cuda_runtime.h>
+#include "arch.cuh"
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -21,7 +22,7 @@ using F8 = __nv_fp8_e4m3;
 constexpr float XN_SCALE = 16.f;      // (= f8m::XN_SCALE, fp8msa.cuh: the LayerNorm'd rows' e4m3 scale)
 constexpr float LOG2E = 1.4426950408889634f;
 __device__ __forceinline__ void cpAsync16(void* dst, const void* src, bool valid) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
   uint32_t d = (uint32_t)__cvta_generic_to_shared(dst);
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(d), "l"(src), "r"(valid ? 16 : 0) : "memory");
 #else
@@ -29,12 +30,12 @@ __device__ __forceinline__ void cpAsync16(void* dst, const void* src, bool valid
 #endif
 }
 __device__ __forceinline__ void cpCommit() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
   asm volatile("cp.async.commit_group;" ::: "memory");
 #endif
 }
 template <int N> __device__ __forceinline__ void cpWait() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
   asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
 #endif
 }
@@ -43,7 +44,7 @@ __device__ __forceinline__ void ldsm4(uint32_t* r, const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH >= 890 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204
 #define LF_P8_DEVICE 1
 __device__ __forceinline__ void mma8f(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -57,6 +58,7 @@ __device__ __forceinline__ void ldsm4t(uint32_t* r, const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
+#if !defined(__HIP__)     // (used only by the e4m3 kernels, whose bodies are empty on AMD GPUs: LF_P8_DEVICE)
 __device__ __forceinline__ void mma16816(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
@@ -64,6 +66,7 @@ __device__ __forceinline__ void mma16816(float* d, const uint32_t* a, uint32_t b
 __device__ __forceinline__ float sigmH(float x) {
   float t; asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * x)); return fmaf(0.5f, t, 0.5f);
 }
+#endif
 template <class PT> __device__ __forceinline__ float4 pairLd4(const float* p, size_t i) {
   if constexpr (std::is_same_v<PT, float>) return *reinterpret_cast<const float4*>(p + i);
   else {

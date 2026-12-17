@@ -17,6 +17,8 @@
 #                                              (100 and 120, Blackwell, need CUDA 12.8 or newer)
 #   --rpath='$ORIGIN/../../nvidia/cublas/lib'   where the binaries look for cuBLAS (pip's nvidia-cublas-cu12)
 #   --cuda-home=<toolkit dir>                  where CUPTI's header is looked for (default: the nvcc on the PATH's)
+# AMD GPUs (ROCm): with hipcc on the PATH and no nvcc, or --rocm-path=<ROCm dir> (whose bin/hipcc is used), the ports
+# are compiled with hipcc for the card offload-arch reports, or for --archs="gfx942 gfx1100"; cf-af3 and cf-af2 so far.
 # A TEST build only: --define=NAME[=VALUE] (repeatable) compiles the ports with -DNAME[=VALUE] - the shared-scratch
 # proof (af3/src/common.cuh, LF_SCRATCH_PROOF; dev/scratch_proof.py), never a shipped binary's.
 # No environment variable is read: every setting is one of these flags.
@@ -25,23 +27,33 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # cpp/ is the submodule sokrypton/colabfold-cpp: a clone without --recursive (or a tarball made without
 # git ls-files --recurse-submodules) has it empty
 [ -f "$here/cpp/featurise/featurise.cpp" ] || { echo "cpp/ is empty: run  git submodule update --init  (it is sokrypton/colabfold-cpp)" >&2; exit 1; }
-archs=""; rpath_dir=""; cuda_home=""; ports=(); defines=()
+archs=""; rpath_dir=""; cuda_home=""; rocm_path=""; ports=(); defines=()
 for a in "$@"; do
   case "$a" in
     --archs=?*) archs="${a#--archs=}" ;;
     --rpath=?*) rpath_dir="${a#--rpath=}" ;;
     --cuda-home=?*) cuda_home="${a#--cuda-home=}" ;;
+    --rocm-path=?*) rocm_path="${a#--rocm-path=}" ;;
     --define=?*) defines+=("-D${a#--define=}") ;;
-    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --rpath=<dir>, --cuda-home=<dir>, --define=NAME[=VALUE], each with a value)" >&2; exit 1 ;;
+    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --rpath=<dir>, --cuda-home=<dir>, --rocm-path=<dir>, --define=NAME[=VALUE], each with a value)" >&2; exit 1 ;;
     *) ports+=("$a") ;;
   esac
 done
+# (ROCm: --rocm-path, or a hipcc on the PATH where there is no nvcc)
+hipcc_bin=""
+if [ -n "$rocm_path" ]; then hipcc_bin="$rocm_path/bin/hipcc"; [ -x "$hipcc_bin" ] || { echo "no hipcc in $rocm_path/bin" >&2; exit 1; }
+elif ! command -v nvcc >/dev/null 2>&1; then hipcc_bin="$(command -v hipcc 2>/dev/null || true)"; fi
 for a in $archs; do
-  case "$a" in *[!0-9a]*|'') echo "--archs= takes compute capabilities like \"75 80 90\", not '$a'" >&2; exit 1 ;; esac
+  if [ -n "$hipcc_bin" ]; then
+    case "$a" in gfx[0-9]*) ;; *) echo "--archs= takes AMD GPU targets like \"gfx942 gfx1100\", not '$a'" >&2; exit 1 ;; esac
+  else
+    case "$a" in *[!0-9a]*|'') echo "--archs= takes compute capabilities like \"75 80 90\", not '$a'" >&2; exit 1 ;; esac
+  fi
 done
-[ ${#ports[@]} -gt 0 ] || ports=(af3 af2 ef2)
+if [ ${#ports[@]} = 0 ]; then ports=(af3 af2 ef2); [ -z "$hipcc_bin" ] || ports=(af3 af2); fi
 for port in "${ports[@]}"; do      # (named before anything is forked: a typo must not leave half a build running)
   case "$port" in af3|af2|plm|ef2|msap|mfold|bioemu2|rfd4p|featurise) ;; *) echo "unknown port $port (af3, af2, plm, ef2, msap, mfold, bioemu2, rfd4p, featurise)" >&2; exit 1 ;; esac
+  [ -z "$hipcc_bin" ] || case "$port" in af3|af2|featurise) ;; *) echo "$port is not yet available on ROCm (af3, af2)" >&2; exit 1 ;; esac
 done
 cc="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d '. ')"
 arch="sm_$cc"; [ "$cc" = 100 ] && arch=sm_100a   # (a B200: the arch-specific target, which carries the tcgen05 kernels)
@@ -56,6 +68,21 @@ if [ -n "$archs" ]; then           # every listed card's SASS, and the newest's 
   arch="sm_${archs// /,sm_}"; cc="multi"
 fi
 rpath=(); [ -z "$rpath_dir" ] || rpath=(-Xlinker -rpath -Xlinker "$rpath_dir")
+# ROCm: hipcc for the card offload-arch (or amdgpu-arch, or rocminfo) names, or each of --archs; the ports find hipBLAS,
+# hipBLASLt and the HIP runtime in the ROCm the compiler came from (--rpath= adds a directory before it)
+if [ -n "$hipcc_bin" ]; then
+  rocm_bin="$(dirname "$hipcc_bin")"
+  if [ -z "$archs" ]; then
+    for probe in "$rocm_bin/offload-arch" "$rocm_bin/amdgpu-arch" offload-arch amdgpu-arch; do
+      archs="$("$probe" 2>/dev/null | grep -m1 '^gfx' || true)"; [ -z "$archs" ] || break
+    done
+    [ -n "$archs" ] || archs="$( ("$rocm_bin/rocminfo" || rocminfo) 2>/dev/null | grep -o -m1 'gfx[0-9a-f]*' || true)"
+  fi
+  archflags=""; for a in $archs; do archflags+=" --offload-arch=$a"; done
+  arch="$archs"; cc="${archs:+rocm}"
+  rocm_lib="$("$rocm_bin/hipconfig" --rocmpath 2>/dev/null || dirname "$rocm_bin")/lib"
+  rpath+=(-Wl,-rpath,"$rocm_lib")
+fi
 # CUPTI's header (af3/src/profile.cuh; the library itself is loaded only for --profile): NVIDIA's runfile and .deb
 # toolkits put it in <cuda>/extras/CUPTI/include, which nvcc does not search; a conda toolkit has it in include/.
 cupti=(); nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
@@ -128,6 +155,7 @@ if [ "${ports[*]}" = featurise ]; then
   exit $status
 fi
 if [ -z "$cc" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
+  [ -z "$hipcc_bin" ] || { echo "no AMD GPU (offload-arch says nothing) - to build for a card that is not here, name it: --archs=\"gfx942\"" >&2; exit 1; }
   echo "no NVIDIA GPU (nvidia-smi says nothing) - to build for a card that is not here, name it: --archs=\"80\"" >&2; exit 1; fi
 building=(); ready=()
 for port in "${ports[@]}"; do
@@ -158,9 +186,10 @@ for port in "${ports[@]}"; do
   [ "$port" != rfd4p ] || { extra=("$here"/ef2/src/*.cuh "$here"/cpp/rfd4p/src/*.h "$here"/cpp/rfd4p/featurise/*.cpp \
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \
     link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; }
+  [ -z "$hipcc_bin" ] || extra+=("$here"/hip/*.h)
   stamp="$arch $rpath_dir ${cupti[*]} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* "${extra[@]}" "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"
   if [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
-  if [ -z "$nvcc_bin" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
+  if [ -z "$nvcc_bin" ] && [ -z "$hipcc_bin" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
     echo "nvcc not found: install the CUDA toolkit (12.x or 13.x, with cuBLAS) and put its bin/ on PATH" >&2; exit 1; fi
   building+=("./cf-$port")
   # (-O1: nvcc's -O is the HOST code's level - the device code is optimised either way, its SASS byte-identical
@@ -173,6 +202,23 @@ for port in "${ports[@]}"; do
   case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own)
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu")
+  # (ROCm: the same units through hipcc - its -O is the device code's level too, so -O3; --use_fast_math's denormal
+  # flush, but not clang's fast-math, which would fold away the -INFINITY masks; the shims in hip/shim stand in for
+  # the CUDA headers)
+  if [ -n "$hipcc_bin" ]; then
+    hfast=(); [ -z "$fast" ] || hfast=(-fgpu-flush-denormals-to-zero)
+    ( cd "$here/$port" && $prio "$hipcc_bin" -x hip -O3 -std=c++17 $archflags -fgpu-default-stream=per-thread ${hfast[@]+"${hfast[@]}"} \
+        -I"$here/hip/shim" -include "$here/hip/cuda_to_hip.h" ${defines[@]+"${defines[@]}"} -c src/$port.cu -o "$out.o" >> "$log" 2>&1 \
+      && for x in ${others[@]+"${others[@]}"}; do $prio "$hipcc_bin" -x hip -O3 -std=c++17 $archflags -fgpu-default-stream=per-thread \
+           ${hfast[@]+"${hfast[@]}"} -I"$here/hip/shim" -include "$here/hip/cuda_to_hip.h" ${defines[@]+"${defines[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 || exit 1; done \
+      && until [ ${#link[@]} = 0 ] || [ "$(cat "$linkstamp" 2>/dev/null)" = "$linkwant" ]; do
+           [ "$(cat "$linkstamp" 2>/dev/null)" != failed ] || { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
+           sleep 1; done \
+      && "$hipcc_bin" $archflags "$out.o" $(for x in ${others[@]+"${others[@]}"}; do printf '%s ' "$out.$(basename "$x" .cu).o"; done) "${link[@]}" -lhipblas -lhipblaslt -ldl "${rpath[@]}" -o "$out.building" >> "$log" 2>&1 \
+      && rm -f "$out.o" "$out".*.o && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \
+      || { echo "FAILED $port for $arch" >> "$log"; exit 1; } ) &
+    pids+=($!); continue
+  fi
   ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
       -o "$out.o" >> "$log" 2>&1 \
     && for x in ${others[@]+"${others[@]}"}; do $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" \

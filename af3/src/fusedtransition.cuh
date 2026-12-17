@@ -531,7 +531,11 @@ __global__ void __launch_bounds__(WM * 64) fusedTransitionSplitK(float* __restri
       *reinterpret_cast<half2*>(Hs + (wm * 16 + g) * LDH + c) = __floats2half2_rn(fmaxf(ha[nt][0] + bb0, 0.f), fmaxf(ha[nt][1] + bb1, 0.f));
       *reinterpret_cast<half2*>(Hs + (wm * 16 + g + 8) * LDH + c) = __floats2half2_rn(fmaxf(ha[nt][2] + bb0, 0.f), fmaxf(ha[nt][3] + bb1, 0.f));
     }
+#if defined(__HIP__)
+    __syncthreads();     // (AMD GPUs: no named barriers; every warp reaches this once a chunk)
+#else
     asm volatile("bar.sync %0, 64;" ::"r"(1 + wm) : "memory");     // the pair's two halves
+#endif
 #pragma unroll
     for (int t = 0; t < NC / 16; ++t) {
       uint32_t pa[4];

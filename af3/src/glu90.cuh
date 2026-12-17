@@ -18,6 +18,13 @@
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include "flash_tc5.cuh"   // tc5a::map3
+#if defined(__HIP__)     // (AMD GPUs have no wgmma or TMA: never used, and the pair transition takes transitionUpK)
+namespace glu90 {
+constexpr int BM = 64;
+inline bool use(int, int, size_t) { return false; }
+template <class... A> inline void up(A&&...) {}
+}  // namespace glu90
+#else
 
 namespace glu90 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -278,3 +285,4 @@ inline void up(const __nv_bfloat16* x, size_t rows, int C, int I, const std::str
   glu90K<<<(unsigned)std::min(p.num_tiles, sms), NTHR, SMEM, STREAM>>>(p);
 }
 }  // namespace glu90
+#endif

@@ -598,7 +598,7 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ Wt,
     TA* __restrict__ a, TA* __restrict__ b, T2* __restrict__ t2, int n, int np, size_t cs,
     const float* __restrict__ bias = nullptr, RectMap rm = {}) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 890
   if constexpr (sizeof(TA) == 1) return;
 #endif
   // [rm.ab0, rm.ab1): the a/b steps (8 channels each) this launch makes - a and b written at their channels' places, so
