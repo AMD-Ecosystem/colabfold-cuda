@@ -61,7 +61,7 @@ Advanced options:
 | `--step-scale=S` | the sampler's step scale (default: the mode's) |
 | `--mem` | device memory in use at each phase, and the largest scratch buffers |
 | `<input dir> --weights=<dir>` | fold an already featurised directory, with the weights in `<dir>` |
-| `--serve=<dir>` | stay resident and fold each `<id>.job` that appears in `<dir>` |
+| `--batch=<file>`, `--serve=<dir>`, `--server=<dir>` | many folds on one warm process ([Many folds](../README.md#many-folds)). A line or a served job may set its own `--seed`, `--steps`, `--samples`, `--step-scale`, `--passes`, `--sampler`, `--potentials`, `--defaults`, `--frames`, `--mode` and the propagation flags. Each output is byte-identical to folding that input alone |
 
 ## Output
 

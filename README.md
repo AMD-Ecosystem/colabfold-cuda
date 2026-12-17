@@ -96,9 +96,33 @@ bash build.sh bioemu2 && ./cf-bioemu2 --sequence=$SEQ --samples=10 --out=6mrr-en
 - Besides the PDB (or mmCIF), a fold writes AlphaFold 3-style confidence files: pLDDT, PAE, pTM, and ipTM for a
   complex (and, from `cf-af3`, the ranking score).
 - The KRAS job above takes about 1.6 s on an A100 once its weights are on disk.
-- Many AF3 folds: `./cf-af3 --batch=<file>` folds every line (`<out.pdb> <input flags>`) in one process, and
-  `./cf-af3 --serve=<dir>` keeps a model loaded so each `./cf-af3 --server=<dir> --job=...` is a warm fold (about
-  0.5 s for a small protein).
+- Many folds, the same three ways for `cf-af3`, `cf-af2`, `cf-ef2` and `cf-bioemu2` (see "Many folds" below).
+
+### Many folds
+
+Each port loads its weights and starts CUDA in about a second, which is most of a small fold. Three flags pay
+that once:
+
+- `--batch=<file>` folds every line of `<file>` in one process. A line is `<out> <input flags> [its own settings]`,
+  quoted as a shell would; `#` starts a comment. The command's flags apply to every line, and a line's own settings
+  win over them:
+
+  ```
+  # lines.txt
+  a_s1.pdb --job=a.json --seed=1
+  a_s2.pdb --job=a.json --seed=2
+  b.cif    --sequence=MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ --steps=50
+  ```
+
+  `./cf-af2 --batch=lines.txt --model=model_1_multimer_v3` folds them on one warm process, each line featurised
+  while the ones before it fold. Each output is byte-identical to folding that line alone. A line that cannot be
+  read or featurised is reported by its line number and skipped; the rest fold, and the batch exits 1.
+- `--serve=<dir>` stays up with the model's weights on the device. Each `./cf-<port> --server=<dir> --job=...
+  --out=...` then featurises its input, hands it to the server, waits, and exits with the server's status: about 0.1-0.4 s a
+  command for a small protein, and byte-identical to a cold fold.
+- A batch line and a served job may set the same settings: the ones that change a fold but not the loaded model
+  (`--seed`, `--steps`, `--samples`, `--recycles`, sampler flags and the like - each port's `--help` lists its own).
+  Anything else, another model or precision, or a server of another port is refused by name.
 
 ## Speed
 

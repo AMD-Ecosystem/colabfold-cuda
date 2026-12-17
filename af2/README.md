@@ -147,6 +147,13 @@ Advanced options:
 | `--mem` | prints the device memory in use at each phase, and the largest scratch buffers |
 | `--profile` | prints the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`) |
 
+### Many folds
+
+`--batch=<file>`, `--serve=<dir>` and `--server=<dir>` fold many inputs on one warm process
+([Many folds](../README.md#many-folds)). A line or a served job may set its own `--seed`, `--recycles`,
+`--tolerance`, `--use-dropout` (monomers), `--raw-confidences`, `--relax` and `--frames`; the model is the command's.
+Each output is byte-identical to folding that input alone.
+
 ## Output
 
 For `--out=fold.pdb`:
