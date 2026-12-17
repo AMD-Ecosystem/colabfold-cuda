@@ -419,7 +419,7 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
 #pragma unroll
   for (int ks0 = 0; ks0 < KS; ks0 += 8) {
 #pragma unroll
-    for (int d = 0; d < 8; ++d) {
+    for (int d = 0; d < 8 && ks0 + d < KS; ++d) {      // (KS is 4 at 64 channels)
       int ks = ks0 + d, k = ks * 16 + 2 * tig;
       xa[ks][0] = pack2(nrm(ra, ma, ia, k), nrm(ra, ma, ia, k + 1));
       xa[ks][1] = pack2(nrm(rb, mb, ib, k), nrm(rb, mb, ib, k + 1));
