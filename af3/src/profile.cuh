@@ -43,6 +43,8 @@ inline void report(int top) {
 #include <rocprofiler-sdk/context.h>
 #include <rocprofiler-sdk/fwd.h>
 #include <rocprofiler-sdk/registration.h>
+#include <unistd.h>
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 // (the two record layouts read below, as rocprofiler-sdk 1.4 declares them in buffer_tracing.h and callback_tracing.h; those
@@ -83,18 +85,29 @@ inline void codeObjectCb(rocprofiler_callback_tracing_record_t r, rocprofiler_us
   if (n.size() > 3 && n.compare(n.size() - 3, 3, ".kd") == 0) n.resize(n.size() - 3);
   std::lock_guard<std::mutex> g(mu); kernelNames[d->kernel_id] = n;
 }
+// rocprofiler-sdk writes a dispatch's record from a thread of its own some time after the kernel ends, so a flush right
+// after cudaDeviceSynchronize delivers only the records written so far (a tenth of a cf-af2 fold's; the rest followed
+// within half a second). Dispatches are counted as they are enqueued, and start/stop wait for that many records.
+inline std::atomic<long> enqueued{0}, delivered{0};
+inline void enqueueCb(rocprofiler_callback_tracing_record_t r, rocprofiler_user_data_t*, void*) {
+  if (r.kind == ROCPROFILER_CALLBACK_TRACING_KERNEL_DISPATCH && r.operation == ROCPROFILER_KERNEL_DISPATCH_ENQUEUE &&
+      r.phase == ROCPROFILER_CALLBACK_PHASE_EXIT) ++enqueued;
+}
 inline void dispatchCb(rocprofiler_context_id_t, rocprofiler_buffer_id_t, rocprofiler_record_header_t** headers, size_t n, void*, uint64_t) {
   std::lock_guard<std::mutex> g(mu);
   for (size_t i = 0; i < n; ++i) {
     if (headers[i]->category != ROCPROFILER_BUFFER_CATEGORY_TRACING || headers[i]->kind != ROCPROFILER_BUFFER_TRACING_KERNEL_DISPATCH) continue;
     auto* k = (const lfKernelDispatchRecord*)headers[i]->payload;
+    ++delivered;
     if (!on) continue;
     auto it = kernelNames.find(k->dispatch_info.kernel_id);
     account(it == kernelNames.end() ? "?" : it->second.c_str(), k->start_timestamp, k->end_timestamp);
   }
 }
 inline int toolInit(rocprofiler_client_finalize_t, void*) {
+  static const rocprofiler_tracing_operation_t enqueue = ROCPROFILER_KERNEL_DISPATCH_ENQUEUE;
   if (createContext(&context) || configureCallback(context, ROCPROFILER_CALLBACK_TRACING_CODE_OBJECT, nullptr, 0, codeObjectCb, nullptr) ||
+      configureCallback(context, ROCPROFILER_CALLBACK_TRACING_KERNEL_DISPATCH, &enqueue, 1, enqueueCb, nullptr) ||
       createBuffer(context, 16 << 20, 8 << 20, ROCPROFILER_BUFFER_POLICY_LOSSLESS, dispatchCb, nullptr, &buffer) ||
       configureBuffer(context, ROCPROFILER_BUFFER_TRACING_KERNEL_DISPATCH, nullptr, 0, buffer) || startContext(context)) return -1;
   ready = true;
@@ -121,10 +134,18 @@ inline void init() {
   }
   if (forceConfigure(configure) != ROCPROFILER_STATUS_SUCCESS || !ready) { fprintf(stderr, "--profile: rocprofiler-sdk refused to start its kernel tracing\n"); lfExit(1); }
 }
-inline void start() { flushBuffer(buffer); std::lock_guard<std::mutex> g(mu); byName.clear(); busy = 0; first = UINT64_MAX; last = 0; on = true; }
-inline void stop(int top = 25) {
+inline void settle() {      // every kernel enqueued so far has ended and its record has been delivered
   CK(cudaDeviceSynchronize());
-  flushBuffer(buffer);
+  for (int i = 0; i < 6000; ++i) {
+    flushBuffer(buffer);
+    if (delivered >= enqueued) return;
+    usleep(5000);
+  }
+  fprintf(stderr, "--profile: %ld kernel dispatch records were not delivered in 30 s\n", (long)(enqueued - delivered));
+}
+inline void start() { settle(); std::lock_guard<std::mutex> g(mu); byName.clear(); busy = 0; first = UINT64_MAX; last = 0; on = true; }
+inline void stop(int top = 25) {
+  settle();
   std::lock_guard<std::mutex> g(mu);
   on = false;
   report(top);
