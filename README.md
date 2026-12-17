@@ -78,8 +78,8 @@ bash build.sh bioemu2 rfd4p msap    # the others, by name, when you want them
   then `rocm-sdk init`) so that `hipcc` is on the PATH, and run `bash build.sh af2 af3`: with `hipcc` and no `nvcc`
   it compiles for the GPU `offload-arch` reports (`--archs="gfx942 gfx1100"` names others, `--rocm-path=<dir>` a ROCm
   elsewhere). On MI300 (gfx942), MI350 (gfx950) and RDNA4 (gfx12) GPUs the default takes the FP8 matrix products
-  that run through hipBLASLt (`--no-fp8` turns them off); the hand-written FP8 kernels and `--profile` are not
-  available there yet.
+  that run through hipBLASLt (`--no-fp8` turns them off); the hand-written FP8 kernels are not available there yet.
+  `--profile` reads rocprofiler-sdk (`librocprofiler-sdk.so.1`, in the same wheels) in place of CUPTI.
 - On Google Colab, `bash colab_setup.sh --accept-model-terms=alphafold3` builds `cf-af3`, `cf-af2` and `cf-ef2` and
   fetches their weights in one step. The flag accepts AlphaFold 3's terms (below): without it the build completes
   but the script stops, with an error, at AlphaFold 3's weights.

@@ -145,7 +145,7 @@ Advanced options:
 | `--exact` | float32 throughout - the path held to the reference at ~1e-6; slower. The default is the fast path: f16/bf16 storage on the tensor cores |
 | `--no-fp8` | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
 | `--mem` | prints the device memory in use at each phase, and the largest scratch buffers |
-| `--profile` | prints the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`) |
+| `--profile` | prints the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`; on an AMD GPU, ROCm's rocprofiler-sdk) |
 
 ## Output
 

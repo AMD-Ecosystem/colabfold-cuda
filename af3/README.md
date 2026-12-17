@@ -184,7 +184,7 @@ than fetched. Folds are byte-identical either way.
 | `--chai-second-order` | Chai-1's two denoiser calls a step (chai-lab's own sampler) |
 | `--mem` | the device memory in use at each phase, and the largest scratch buffers |
 | `--stages` | each stage's time, the trunk's and the diffusion's |
-| `--profile` | the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`) |
+| `--profile` | the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`; on an AMD GPU, ROCm's rocprofiler-sdk) |
 
 ### Many folds
 
