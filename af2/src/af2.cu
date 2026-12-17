@@ -1016,6 +1016,9 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;   // stay up, folding each job dropped there
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
+#if defined(__HIP__)
+  if (profile) prof::init();     // (AMD GPUs: rocprofiler-sdk instruments a queue as it is made, so it must be in place before the first launch)
+#endif
   if (weights.empty()) { fprintf(stderr, "--weights=<dir> is required\n"); return 1; }
   if (!lf::isFloat32ExportOrExit(weights)) { bundleDir = weights; weights.clear(); }
   if (saveEmbeddings && ((embeddingsOnly && RELAX) || TOLERANCE > 0 || !serveDir.empty() || !FRAMES_DIR.empty() || !oracle.empty() || out == "/dev/null")) {
