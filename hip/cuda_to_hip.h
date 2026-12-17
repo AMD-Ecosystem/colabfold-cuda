@@ -11,6 +11,7 @@
 #include <hipblas/hipblas.h>
 #include <hipblaslt/hipblaslt.h>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 #endif
@@ -29,7 +30,7 @@
 #define CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT
 #define CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET
 #define CUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
-#define CUBLAS_COMPUTE_32F_FAST_TF32 HIPBLAS_COMPUTE_32F    // (no TF32 in rocBLAS: f32, slower and more accurate)
+#define CUBLAS_COMPUTE_32F_FAST_TF32 HIPBLAS_COMPUTE_32F    // (hipBLAS exposes no TF32 mode: f32, slower and more accurate)
 #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
 #define CUBLAS_GEMM_DEFAULT_TENSOR_OP HIPBLAS_GEMM_DEFAULT
 #define CUBLAS_OP_N HIPBLAS_OP_N
@@ -41,7 +42,7 @@
 #define CUDA_R_16F HIP_R_16F
 #define CUDA_R_32F HIP_R_32F
 #define CUDA_R_8F_E4M3 (lfE4m3Fnuz() ? HIP_R_8F_E4M3_FNUZ : HIP_R_8F_E4M3)
-#define cublasCreate hipblasCreate
+#define cublasCreate lfBlasCreate
 #define cublasDestroy hipblasDestroy
 #define cublasGemmEx hipblasGemmEx
 #define cublasGemmStridedBatchedEx hipblasGemmStridedBatchedEx
@@ -246,6 +247,25 @@ inline bool lfE4m3Fnuz() {
     return strncmp(p.gcnArchName, "gfx94", 5) == 0;
   }();
   return fnuz;
+}
+// rocBLAS hands every GEMM on gfx12 to hipBLASLt by default (ROCBLAS_USE_HIPBLASLT), asking its heuristic for one
+// solution; hipBLASLt 1.3's f32 heuristic on gfx12 ranks several solutions equal and returns a different first one from
+// one process to the next, so two folds of one input run different kernels (each deterministic, their sums rounded in
+// another order) and differ in the last bits, which a chaotic input makes gross (AF3's kitchen-sink job: 5 A apart,
+// where rocBLAS's own gfx12 kernels gave the same bits four times in four). Those kernels cost about the same here
+// (the trunk faster, the diffusion slower), so an RDNA4 card (gfx120x, where this was seen) keeps them unless the
+// environment says otherwise. Set before the first handle is made, which is early enough: hipBLASLt's log then
+// records no call
+inline hipblasStatus_t lfBlasCreate(hipblasHandle_t* h) {
+  static const bool once = [] {
+    int d = 0; hipDeviceProp_t p;
+    if (hipGetDevice(&d) == hipSuccess && hipGetDeviceProperties(&p, d) == hipSuccess &&
+        strncmp(p.gcnArchName, "gfx120", 6) == 0)
+      setenv("ROCBLAS_USE_HIPBLASLT", "0", 0);
+    return true;
+  }();
+  (void)once;
+  return hipblasCreate(h);
 }
 #endif
 #if defined(__HIP_DEVICE_COMPILE__)
