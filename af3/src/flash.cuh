@@ -349,6 +349,10 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
   const int QN = qhi ? qhi : n;
   int q0 = qlo + blockIdx.x * BQ;
   const bool warpLive = q0 + warp * 16 < QN;
+  // (AMD matrix cores: a dead warp whose wavefront partner is live computes along - its query rows are zeros and it
+  // stores nothing - because a warp alone in the arithmetic takes the shuffle emulation, mfma.cuh, and at 80 blocks the
+  // slowest wavefront is the kernel's time: 318 us against 63 us a launch at 261 and 214 tokens on an MI300X)
+  const bool warpWork = warpLive || (LF_MFMA && q0 + (warp ^ 1) * 16 < QN);
   // the loads, with compile-time trip counts and 32-bit offsets: written as a strided loop from
   // threadIdx.x the compiler could not unroll it, and the per-tile index arithmetic was ~800
   // integer instructions a thread against 36 tensor-core MMAs
@@ -503,7 +507,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
       if (tile + 1 < tiles) issue((tile + 1) * BK, st ^ 1);
       else if constexpr (GATE_SM) issueGate(st ^ 1);
     }
-    if (warpLive) {
+    if (warpWork) {
       const half *K = Kst(st), *V = Vst(st), *B = Bst(st); const float* Ms = Mst(st);
       const half* rowp = B + (warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * LDB + (lane >> 4) * 8;
       // S starts from the bias (and the key mask), and the tensor cores accumulate Q.K onto it
@@ -1249,6 +1253,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
   };
   auto ib = [&](int mt) { return q0 + warp * 16 * MT + mt * 16 + g; };
   const bool warpLive = q0 + warp * 16 * MT < n;
+  const bool warpWork = warpLive || (LF_MFMA && q0 + (warp ^ 1) * 16 * MT < n);     // (as flashGridHalf's: the partner warp's sake)
   // D 8: one m16n8k8 A fragment a tile (rows g and g + 8, k 2 tig and one more) in qa[mt][0][0..1]
   static_assert(D != 8 || BK % 32 == 0, "an 8-wide head's K and V are read four key tiles an ldmatrix");
   uint32_t qa[MT][(D + 15) / 16][4];
@@ -1287,7 +1292,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
     }
     // a warp whose query rows all lie past n (the last query tile's padding: at 261 tokens one warp-tile in ten) takes
     // the loads and the barriers and nothing else - warp-uniform, so a live warp's arithmetic is the same
-    if (warpLive) {
+    if (warpWork) {
     const half *K = Kst(st), *V = Vst(st), *B = Bst(st);
     uint32_t sh[MT][BK / 8][2];
     // the bias tile straight into the score accumulators' layout by ldmatrix - an 8x8 matrix's thread t holds row t / 4,
