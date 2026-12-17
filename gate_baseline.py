@@ -39,13 +39,30 @@ def baseline(here, write=False):
     return os.path.join(here, "gate-baseline.m2.json")
 
 
+def amd_gpu():
+    """'AMD Instinct MI300X', 'AMD Radeon RX 7900 XTX' - the first AMD GPU's name from rocminfo, else its gfx target."""
+    try:
+        text = subprocess.run(["rocminfo"], capture_output=True, text=True).stdout
+    except OSError:
+        return ""
+    for agent in text.split("*******")[1:]:
+        gfx = re.search(r"^\s*Name:\s*(gfx[0-9a-f]+)\s*$", agent, re.M)
+        if gfx:
+            name = re.search(r"^\s*Marketing Name:\s*(.*?)\s*$", agent, re.M)
+            return (name.group(1) if name else "") or gfx.group(1)
+    return ""
+
+
 def gpu():
-    """'a100-sxm4-40gb', 'gh200-480gb', 'rtx-pro-6000-...' - the first CUDA device's name, from nvidia-smi."""
+    """'a100-sxm4-40gb', 'gh200-480gb', 'rtx-pro-6000-...' - the first CUDA device's name, from nvidia-smi; on a ROCm
+    machine the first AMD GPU's ('mi300x', 'mi355x', 'radeon-rx-7900-xtx')."""
     try:
         name = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader", "-i", "0"],
                               capture_output=True, text=True).stdout
     except OSError:
         name = ""
+    if not name.strip():
+        name = re.sub(r"\b(amd|instinct)\b", "", amd_gpu().lower())
     slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower().replace("nvidia", "")).strip("-")
     return slug or "unknown"
 
