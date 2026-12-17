@@ -202,8 +202,15 @@ template <int N> __device__ __forceinline__ void cpWait() {
   asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
 #endif
 }
+// (HIP: inlined. As calls they took the fragment arrays' addresses, which put every kernel's fragments in scratch memory;
+// clang compiles the inlined form in ordinary time)
+#if defined(__HIP__)
+#define LF_LDSM_EMU __forceinline__
+#else
+#define LF_LDSM_EMU __noinline__
+#endif
 #if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 750
-__device__ __noinline__ void ldsm2Emu(uint32_t* r, uint32_t a) {
+__device__ LF_LDSM_EMU void ldsm2Emu(uint32_t* r, uint32_t a) {
   const int lane = threadIdx.x & 31;
 #pragma unroll
   for (int m = 0; m < 2; ++m) {
@@ -215,7 +222,7 @@ __device__ __noinline__ void ldsm2Emu(uint32_t* r, uint32_t a) {
 #endif
   }
 }
-__device__ __noinline__ void ldsm4Emu(uint32_t* r, uint32_t a) {
+__device__ LF_LDSM_EMU void ldsm4Emu(uint32_t* r, uint32_t a) {
   const int lane = threadIdx.x & 31;
 #pragma unroll
   for (int m = 0; m < 4; ++m) {
@@ -227,7 +234,7 @@ __device__ __noinline__ void ldsm4Emu(uint32_t* r, uint32_t a) {
 #endif
   }
 }
-__device__ __noinline__ void ldsm4tEmu(uint32_t* r, uint32_t a) {
+__device__ LF_LDSM_EMU void ldsm4tEmu(uint32_t* r, uint32_t a) {
   const int lane = threadIdx.x & 31;
 #pragma unroll
   for (int m = 0; m < 4; ++m) {
