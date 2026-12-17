@@ -1,5 +1,8 @@
-// AMD matrix cores (CDNA: MI200, MI300, MI350) under the mma.sync fragment layouts the kernels are written in.
+// AMD matrix cores under the mma.sync fragment layouts the kernels are written in: CDNA (MI200, MI300, MI350; LF_MFMA,
+// a 64-lane wavefront holding two of the kernels' warps) and RDNA3 (gfx11, wave32; LF_WMMA, one warp a wavefront).
+// Both give the one entry lfMma16816 the Volta paths in flash.cuh call, so the kernels do not know which.
 //
+// CDNA (LF_MFMA):
 // The kernels' warp is 32 lanes and a CDNA wavefront holds two of them. A warp's m16n8k16 (A 16x16, B 16x8, f32
 // accumulate) is one v_mfma_f32_16x16x16_f16 over the whole wavefront, computed transposed - D^T = B^T A^T - so that
 // each warp's result lands in its own half: the MFMA's A operand holds warp 0's B^T in rows 0-7 and warp 1's in rows
@@ -17,9 +20,12 @@
 #pragma once
 #include <cstdint>
 
+#if LF_MFMA || LF_WMMA
+typedef float lfFloat4 __attribute__((ext_vector_type(4)));     // (the by-value emulation fallbacks in flash.cuh return it)
+#endif
+
 #if LF_MFMA
 typedef _Float16 lfHalf4 __attribute__((ext_vector_type(4)));
-typedef float lfFloat4 __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ bool lfWaveWhole() { return __builtin_amdgcn_read_exec() == ~0ull; }
 __device__ __forceinline__ uint32_t lfGather(uint32_t v, int lane) {
@@ -60,4 +66,83 @@ __device__ __forceinline__ void lfMfma16816(float* d, const uint32_t* a, uint32_
   d[0] += __uint_as_float(lfGather(__float_as_uint(o0), src)); d[1] += __uint_as_float(lfGather(__float_as_uint(o1), src));
   d[2] += __uint_as_float(lfGather(__float_as_uint(o2), src)); d[3] += __uint_as_float(lfGather(__float_as_uint(o3), src));
 }
+__device__ __forceinline__ void lfMma16816(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) { lfMfma16816(d, a, b0, b1); }
+#endif
+
+// RDNA3 (LF_WMMA): a wave32 is one warp, so a warp's m16n8k16 is one v_wmma_f32_16x16x16_f16 with half its columns
+// unused, computed transposed - D^T = B^T A^T - so that the eight otherwise idle rows of the result carry a second copy of
+// D with its columns in another order (below). The instruction's operand layouts are far from mma.sync's: an A lane
+// holds a whole row (16 k, 8 words) and a B lane a whole column, each 16-lane half of the wave holding its own copy (a half
+// whose copy is zero computes zeros), and a D lane holds a column at rows 2i + (L >> 4). So every operand word is one
+// ds_bpermute gather and the result returns through eight more. Lane roles: L the lane, r = L & 15 its row-or-column,
+// R = L >> 4 its half; g = L >> 2 and t = L & 3 the mma.sync group and quad position.
+//   WMMA A operand (lane r = Dw row r): B^T row col(r) - column col(r) of B, word i = b0 of mma lane 4 col(r) + i, word
+//     4 + i = b1 of that lane. col() takes the eight columns twice, in the two orders that put, for mma lane (g, t), each
+//     of its four results at a different element: d0 = D[g][2t] at lane g element t, d1 = D[g][2t+1] at lane 16 + g
+//     element (t+1)&3, d2 = D[g+8][2t] at lane 8 + g element 4 + ((t+2)&3), d3 at lane 24 + g element 4 + ((t+3)&3).
+//   WMMA B operand (lane r = Dw column r): A^T column r = row r of A, word i = a0 (r < 8) or a1 (r >= 8) of mma lane
+//     4 (r & 7) + i, word 4 + i = a2 / a3. Rows r and r + 8 live in the same lanes in different registers, which one
+//     gather cannot serve, so each quad first broadcasts a1 (a3) from position i (one DPP) into the lanes whose a0
+//     (a2) is not wanted, and the rows >= 8 gather from position i ^ 1.
+//   The result: gather e (0..3) reads element e from lane g (d0, when e == t) or 16 + g (d1, when e == (t+1)&3), gather
+//     4 + e from lane 8 + g or 24 + g; a 4-way select on t routes the eight gathers to the four results.
+// 24 gathers, 8 DPP moves, one WMMA and ~24 selects and adds replace the emulation's 32 shuffles, 64 conversions and 128
+// FMAs; and the A-operand words depend on the A fragment alone, so the compiler shares them across the n-tiles a kernel
+// multiplies one Q or P fragment with. (Assembling the operands with v_permlane16 / v_permlanex16 pairs instead of
+// gathers was measured slower on a W7800: more live registers, 12 to 25% longer folds.) The whole-wave check stays: the
+// WMMA writes every lane whatever the exec mask (measured), and a partial wave would gather zeros from idle lanes anyway.
+// gfx12 has the same instruction with other operand layouts (each half of the wave holds half the k range, nothing
+// duplicated); it is not enabled here - its lfWmma16816 would assemble A and B differently behind the same entry.
+#if LF_WMMA
+typedef _Float16 lfHalf16 __attribute__((ext_vector_type(16)));
+typedef float lfFloat8 __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ bool lfWaveWhole() { return __builtin_amdgcn_read_exec_lo() == ~0u; }
+__device__ __forceinline__ uint32_t lfGather(uint32_t v, int lane) {
+  return (uint32_t)__builtin_amdgcn_ds_bpermute(lane << 2, (int)v);
+}
+// column of B that WMMA A-operand row r carries (the table in the comment above): 0 7 2 1 4 3 6 5 4 3 6 5 0 7 2 1
+__device__ __forceinline__ int lfWmmaCol(int r) { return (int)((0x1270563456341270ull >> (4 * r)) & 15); }
+// quad position I's value, in every lane of the quad (DPP quad_perm; unconditional, see lfRor8)
+template <int I> __device__ __forceinline__ uint32_t lfQuadBcast(uint32_t v) {
+  return (uint32_t)__builtin_amdgcn_mov_dpp((int)v, I * 0x55, 0xf, 0xf, true);
+}
+// words I and 4 + I of both operands; sA = 4 col(r) + I, sB = 4 (r & 7) + (I ^ (r >> 3)), mine = (t == I)
+template <int I> __device__ __forceinline__ void lfWmmaWord(uint32_t* A, uint32_t* B, const uint32_t* a, uint32_t b0, uint32_t b1,
+                                                            int sA, int sB, bool mine) {
+  A[I] = lfGather(b0, sA); A[4 + I] = lfGather(b1, sA);
+  const uint32_t q1 = lfQuadBcast<I>(a[1]), q3 = lfQuadBcast<I>(a[3]);
+  const uint32_t w0 = mine ? a[0] : q1, w2 = mine ? a[2] : q3;
+  B[I] = lfGather(w0, sB); B[4 + I] = lfGather(w2, sB);
+}
+__device__ __forceinline__ float lfSel4(uint32_t g0, uint32_t g1, uint32_t g2, uint32_t g3, int k) {
+  const uint32_t lo = (k & 1) ? g1 : g0, hi = (k & 1) ? g3 : g2;
+  return __uint_as_float((k & 2) ? hi : lo);
+}
+// d (the mma.sync C/D fragment, f32) += A (a[0..3]) * B (b0, b1) for this warp, the whole wave present
+__device__ __forceinline__ void lfWmma16816(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  const int L = __lane_id();
+  const int r = L & 15, g = L >> 2, t = L & 3;
+  const int sA = 4 * lfWmmaCol(r), sB = 4 * (r & 7), hiRow = (r >> 3) & 1;
+  union { uint32_t u[8]; lfHalf16 h; } A, B;
+  lfWmmaWord<0>(A.u, B.u, a, b0, b1, sA + 0, sB + (0 ^ hiRow), t == 0);
+  lfWmmaWord<1>(A.u, B.u, a, b0, b1, sA + 1, sB + (1 ^ hiRow), t == 1);
+  lfWmmaWord<2>(A.u, B.u, a, b0, b1, sA + 2, sB + (2 ^ hiRow), t == 2);
+  lfWmmaWord<3>(A.u, B.u, a, b0, b1, sA + 3, sB + (3 ^ hiRow), t == 3);
+  const lfFloat8 zero = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  const lfFloat8 e = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A.h, B.h, zero);
+  // lane (r, R) element i holds D[r][col(2i + R)] (i < 4) and D[r][col(8 + 2 (i - 4) + R)] (i >= 4)
+  const int t1 = (t + 1) & 3, t2 = (t + 2) & 3, t3 = (t + 3) & 3;
+  const uint32_t G0 = lfGather(__float_as_uint(e[0]), g + (t1 == 0 ? 16 : 0));
+  const uint32_t G1 = lfGather(__float_as_uint(e[1]), g + (t1 == 1 ? 16 : 0));
+  const uint32_t G2 = lfGather(__float_as_uint(e[2]), g + (t1 == 2 ? 16 : 0));
+  const uint32_t G3 = lfGather(__float_as_uint(e[3]), g + (t1 == 3 ? 16 : 0));
+  const uint32_t G4 = lfGather(__float_as_uint(e[4]), 8 + g + (t3 == 0 ? 16 : 0));
+  const uint32_t G5 = lfGather(__float_as_uint(e[5]), 8 + g + (t3 == 1 ? 16 : 0));
+  const uint32_t G6 = lfGather(__float_as_uint(e[6]), 8 + g + (t3 == 2 ? 16 : 0));
+  const uint32_t G7 = lfGather(__float_as_uint(e[7]), 8 + g + (t3 == 3 ? 16 : 0));
+  d[0] += lfSel4(G0, G1, G2, G3, t); d[1] += lfSel4(G0, G1, G2, G3, t1);
+  d[2] += lfSel4(G4, G5, G6, G7, t2); d[3] += lfSel4(G4, G5, G6, G7, t3);
+}
+__device__ __forceinline__ void lfMma16816(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) { lfWmma16816(d, a, b0, b1); }
 #endif

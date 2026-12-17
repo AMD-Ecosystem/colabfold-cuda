@@ -45,7 +45,7 @@ __device__ __noinline__ void mma1688hEmu(uint32_t* d, uint32_t a0, uint32_t a1, 
   __half2 h0 = __floats2half2_rn(acc[0], acc[1]), h1 = __floats2half2_rn(acc[2], acc[3]);
   d[0] = *reinterpret_cast<uint32_t*>(&h0); d[1] = *reinterpret_cast<uint32_t*>(&h1);
 }
-#if LF_MFMA
+#if LF_MATRIX
 // the emulation by value, for the matrix-core path's fallback: a pointer into the caller's accumulators would put every
 // accumulator of every kernel in scratch memory (224 to 416 bytes a lane here), on the matrix-core path as well
 __device__ __noinline__ lfFloat4 mma16816EmuV(lfFloat4 d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
@@ -62,8 +62,8 @@ __device__ __noinline__ uint64_t mma16816hEmuV(uint64_t d, uint32_t a0, uint32_t
 #endif
 #endif
 __device__ __forceinline__ void mma16816(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
-#if LF_MFMA
-  if (lfWaveWhole()) { lfMfma16816(d, a, b0, b1); return; }     // (AMD matrix cores, mfma.cuh; a lone warp takes the emulation)
+#if LF_MATRIX
+  if (lfWaveWhole()) { lfMma16816(d, a, b0, b1); return; }     // (AMD matrix cores, mfma.cuh; a lone warp takes the emulation)
   const lfFloat4 c = {d[0], d[1], d[2], d[3]};
   const lfFloat4 v = mma16816EmuV(c, a[0], a[1], a[2], a[3], b0, b1);
   d[0] = v[0]; d[1] = v[1]; d[2] = v[2]; d[3] = v[3];
@@ -101,11 +101,11 @@ __device__ __forceinline__ void mma16816_lsum(float& d0, float& d2, const uint32
 }
 // the same with an f16 accumulator (two half2 registers: row g, row g + 8) - flashGrid2R's scores
 __device__ __forceinline__ void mma16816h(uint32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
-#if LF_MFMA
+#if LF_MATRIX
   if (lfWaveWhole()) {        // (f32 accumulate on the matrix core, rounded to f16 once per k16, where the emulation rounds per k8)
     float2 r0 = __half22float2(*reinterpret_cast<__half2*>(&d[0])), r1 = __half22float2(*reinterpret_cast<__half2*>(&d[1]));
     float acc[4] = {r0.x, r0.y, r1.x, r1.y};
-    lfMfma16816(acc, a, b0, b1);
+    lfMma16816(acc, a, b0, b1);
     __half2 h0 = __floats2half2_rn(acc[0], acc[1]), h1 = __floats2half2_rn(acc[2], acc[3]);
     d[0] = *reinterpret_cast<uint32_t*>(&h0); d[1] = *reinterpret_cast<uint32_t*>(&h1);
     return;
@@ -128,7 +128,7 @@ __device__ __forceinline__ void mma16816h(uint32_t* d, const uint32_t* a, uint32
 }
 // m16n8k8 with an f16 accumulator (an 8-wide head's Q K^T)
 __device__ __forceinline__ void mma1688h(uint32_t* d, uint32_t a0, uint32_t a1, uint32_t b) {
-#if LF_MFMA
+#if LF_MATRIX
   { const uint32_t a[4] = {a0, a1, 0u, 0u}; mma16816h(d, a, b, 0u); return; }     // (k 8: the upper half zero; whole wave or not, mma16816h decides)
 #endif
 #if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 750
