@@ -95,17 +95,32 @@ inline void barrier() {
 }
 
 // the GPUs this process may use, counted without the CUDA runtime (which must not start before the fork):
-// CUDA_VISIBLE_DEVICES's entries where it is set, else the driver's /proc entries
+// CUDA_VISIBLE_DEVICES's entries where it is set, else the driver's /proc entries (ROCm: its own variables and topology)
 inline int visibleGpus() {
-  if (const char* v = getenv("CUDA_VISIBLE_DEVICES")) {
-    int k = 0; for (const char* s = v; *s; ++s) if (*s != ',' && (s == v || s[-1] == ',')) ++k;
-    return k;
+  auto entries = [](const char* v) { int k = 0; for (const char* s = v; *s; ++s) if (*s != ',' && (s == v || s[-1] == ',')) ++k; return k; };
+#if defined(__HIP__)
+  // (ROCm: HIP_VISIBLE_DEVICES, or CUDA_VISIBLE_DEVICES, which HIP also reads, or ROCR_VISIBLE_DEVICES; else the GPU
+  // nodes of the kernel driver's topology - a CPU node's gpu_id is 0)
+  for (const char* name : {"HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"})
+    if (const char* v = getenv(name)) return entries(v);
+  int k = 0;
+  const char* topo = "/sys/class/kfd/kfd/topology/nodes";
+  if (DIR* d = opendir(topo)) {
+    while (dirent* e = readdir(d)) {
+      if (e->d_name[0] == '.') continue;
+      std::string id = std::string(topo) + "/" + e->d_name + "/gpu_id";
+      if (FILE* f = fopen(id.c_str(), "r")) { unsigned g = 0; if (fscanf(f, "%u", &g) == 1 && g) ++k; fclose(f); }
+    }
+    closedir(d);
   }
+#else
+  if (const char* v = getenv("CUDA_VISIBLE_DEVICES")) return entries(v);
   int k = 0;
   if (DIR* d = opendir("/proc/driver/nvidia/gpus")) {
     while (dirent* e = readdir(d)) if (e->d_name[0] != '.') ++k;
     closedir(d);
   }
+#endif
   return k;
 }
 // --gpus=N | --gpus=all from the command line, the flag taken out of it - refused, said, past the GPUs this process can
