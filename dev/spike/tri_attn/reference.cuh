@@ -1,0 +1,142 @@
+// Inputs, the fp64 reference and the error metrics for the triangle attention harness (bench.cu).
+#pragma once
+#include "tri_attn.h"
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#define HK(x)                                                                                        \
+  do {                                                                                               \
+    hipError_t e_ = (x);                                                                             \
+    if (e_ != hipSuccess) {                                                                          \
+      fprintf(stderr, "%s:%d: %s: %s\n", __FILE__, __LINE__, #x, hipGetErrorString(e_));             \
+      exit(1);                                                                                       \
+    }                                                                                                \
+  } while (0)
+
+struct InputScales {
+  float q, k, v, gate, bias;   // standard deviations; bias in log2 units, as stored
+};
+
+// counter-based normal deviates (splitmix64, Box-Muller): the same inputs for a seed on any launch geometry
+__device__ inline uint64_t mix64(uint64_t x) {
+  x += 0x9E3779B97F4A7C15ull;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+  return x ^ (x >> 31);
+}
+__device__ inline float normalAt(uint64_t seed, size_t i) {
+  const uint64_t r = mix64(seed ^ mix64(i));
+  const float u1 = ((r >> 40) + 1) * (1.f / 16777217.f), u2 = ((r >> 16) & 0xFFFFFF) * (1.f / 16777216.f);
+  return sqrtf(-2.f * logf(u1)) * cospif(2.f * u2);
+}
+__global__ void fillQkvgK(__half* p, size_t count, int W, InputScales s, uint64_t seed) {
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < count; i += (size_t)gridDim.x * blockDim.x) {
+    const int role = (int)(i % (4 * (size_t)W)) / W;
+    const float sd = role == 0 ? s.q : role == 1 ? s.k : role == 2 ? s.v : s.gate;
+    p[i] = __float2half(sd * normalAt(seed, i));
+  }
+}
+__global__ void fillBiasK(__half* p, size_t count, int n, int stride, float sd, uint64_t seed) {
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < count; i += (size_t)gridDim.x * blockDim.x)
+    p[i] = (int)(i % stride) < n ? __float2half(sd * normalAt(seed, i)) : __float2half(0.f);
+}
+
+// One block a (checked row, head, query): each of its 64 threads keeps an online softmax over its share of the keys
+// in fp64, then thread 0 merges them. ref is [checked rows][n][W].
+constexpr int REF_THREADS = 64;
+__global__ void __launch_bounds__(REF_THREADS) refTriAttnK(const __half* qkvg, const __half* bias, int biasStride, int n,
+                                                           int heads, double scale, const int* rowsChecked, double* ref) {
+  constexpr int D = TRI_HEAD_DIM;
+  const int i = blockIdx.x, h = blockIdx.y, c = blockIdx.z, tid = threadIdx.x, W = heads * D;
+  const __half* row = qkvg + (size_t)rowsChecked[c] * n * 4 * W;
+  __shared__ double q[D], sm[REF_THREADS], sl[REF_THREADS], sacc[REF_THREADS][D + 1];
+  if (tid < D) q[tid] = (double)__half2float(row[(size_t)i * 4 * W + h * D + tid]) * scale * M_LOG2E;
+  __syncthreads();
+  double m = -INFINITY, l = 0, acc[D] = {};
+  for (int j = tid; j < n; j += REF_THREADS) {
+    const __half* kj = row + (size_t)j * 4 * W + W + h * D;
+    double t = (double)__half2float(bias[((size_t)h * n + i) * biasStride + j]);
+    for (int e = 0; e < D; ++e) t += q[e] * (double)__half2float(kj[e]);
+    const double mNew = fmax(m, t), c0 = exp2(m - mNew), p = exp2(t - mNew);
+    l = l * c0 + p;
+    for (int e = 0; e < D; ++e) acc[e] = acc[e] * c0 + p * (double)__half2float(kj[W + e]);
+    m = mNew;
+  }
+  sm[tid] = m; sl[tid] = l;
+  for (int e = 0; e < D; ++e) sacc[tid][e] = acc[e];
+  __syncthreads();
+  if (tid >= D) return;
+  double M = -INFINITY;
+  for (int t = 0; t < REF_THREADS; ++t) M = fmax(M, sm[t]);
+  double L = 0, o = 0;
+  for (int t = 0; t < REF_THREADS; ++t) {
+    if (sm[t] == -INFINITY) continue;     // (a thread with no keys: n < 64)
+    const double f = exp2(sm[t] - M);
+    L += sl[t] * f; o += sacc[t][tid] * f;
+  }
+  const double g = (double)__half2float(row[(size_t)i * 4 * W + 3 * W + h * D + tid]);
+  ref[((size_t)c * n + i) * W + h * D + tid] = o / L / (1.0 + exp(-g));
+}
+
+struct ErrStats {
+  double maxAbs = 0, refMaxAbs = 0, relRms = 0, cosine = 0;
+  size_t nonFinite = 0, count = 0;
+};
+// out (f16) against ref (fp64), both [k][W] for the same k positions
+inline ErrStats compareToRef(const std::vector<__half>& out, const std::vector<double>& ref) {
+  ErrStats s; s.count = ref.size();
+  double se = 0, sr = 0, so = 0, sor = 0;
+  for (size_t i = 0; i < ref.size(); ++i) {
+    const double o = (double)__half2float(out[i]), r = ref[i];
+    if (!std::isfinite(o)) { ++s.nonFinite; continue; }
+    const double d = o - r;
+    s.maxAbs = std::fmax(s.maxAbs, std::fabs(d)); s.refMaxAbs = std::fmax(s.refMaxAbs, std::fabs(r));
+    se += d * d; sr += r * r; so += o * o; sor += o * r;
+  }
+  s.relRms = std::sqrt(se / sr); s.cosine = sor / std::sqrt(so * sr);
+  return s;
+}
+// the error of the reference itself rounded to f16: the floor of any kernel that stores f16
+inline ErrStats f16Floor(const std::vector<double>& ref) {
+  std::vector<__half> r16(ref.size());
+  for (size_t i = 0; i < ref.size(); ++i) r16[i] = __float2half((float)ref[i]);
+  return compareToRef(r16, ref);
+}
+// a against b over the whole output (both f16)
+inline ErrStats compareWhole(const std::vector<__half>& a, const std::vector<__half>& b) {
+  std::vector<double> bd(b.size());
+  for (size_t i = 0; i < b.size(); ++i) bd[i] = (double)__half2float(b[i]);
+  return compareToRef(a, bd);
+}
+
+// A dump of one launch's inputs from a fold: DIR/meta.txt ("n rows heads biasStride"), DIR/qkvg.f16 ([rows][n][4W]),
+// DIR/bias.f16 ([heads][n][biasStride]), raw little-endian
+struct Dump {
+  int n = 0, heads = 0, biasStride = 0;
+  size_t rows = 0;
+  std::vector<__half> qkvg, bias;
+};
+inline void readRaw(const std::string& path, std::vector<__half>& v, size_t count) {
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) { fprintf(stderr, "cannot open %s\n", path.c_str()); exit(1); }
+  v.resize(count);
+  const size_t got = fread(v.data(), sizeof(__half), count, f);
+  const bool extra = fgetc(f) != EOF;
+  fclose(f);
+  if (got != count || extra) { fprintf(stderr, "%s: expected exactly %zu f16 values\n", path.c_str(), count); exit(1); }
+}
+inline Dump readDump(const std::string& dir) {
+  Dump d;
+  FILE* f = fopen((dir + "/meta.txt").c_str(), "r");
+  if (!f || fscanf(f, "%d %zu %d %d", &d.n, &d.rows, &d.heads, &d.biasStride) != 4) {
+    fprintf(stderr, "cannot read %s/meta.txt (n rows heads biasStride)\n", dir.c_str()); exit(1);
+  }
+  fclose(f);
+  readRaw(dir + "/qkvg.f16", d.qkvg, d.rows * d.n * 4 * (size_t)d.heads * TRI_HEAD_DIM);
+  readRaw(dir + "/bias.f16", d.bias, (size_t)d.heads * d.n * d.biasStride);
+  return d;
+}
