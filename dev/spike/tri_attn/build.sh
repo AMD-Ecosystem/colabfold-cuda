@@ -21,8 +21,9 @@ hipcc "${flags[@]}" -c "${here}/bench.cu" -o "${out}/bench.o"
 hipcc "${flags[@]}" -c "${candidate}" -o "${out}/candidate.o"
 hipcc "--offload-arch=${arch}" "${out}/bench.o" "${out}/candidate.o" -lhipblas -lhipblaslt -ldl -o "${out}/bench"
 hipcc "${flags[@]}" "${here}/shim_probe.cu" -lhipblas -lhipblaslt -ldl -o "${out}/shim_probe"
+hipcc "${flags[@]}" -fPIC -shared "${here}/pylib.cu" -lhipblas -lhipblaslt -ldl -o "${out}/libtriattn.so"
 for level in 1 2; do
   hipcc "${flags[@]}" -DTRI_SPIKE_ABLATE="${level}" "${here}/ablate.cu" -lhipblas -lhipblaslt -ldl -o "${out}/ablate${level}"
 done
 rm -f "${out}/bench.o" "${out}/candidate.o"
-echo "built ${out}/bench (candidate: ${candidate}), shim_probe, ablate1 and ablate2 for ${arch}"
+echo "built ${out}/bench (candidate: ${candidate}), shim_probe, ablate1, ablate2 and libtriattn.so for ${arch}"
