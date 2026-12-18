@@ -276,14 +276,25 @@ def run_oracle(data, passes, weights, fast):
 
 def main():
     write = "--write" in sys.argv
-    only = next((a.split("=", 1)[1].split(",") for a in sys.argv if a.startswith("--only=")), None)
+    selection = [a for a in sys.argv[1:] if a == "--only" or a.startswith("--only=")]
+    if len(selection) > 1 or "--only" in selection:
+        sys.exit("use one --only=<name>[,<name>...]")
+    only = selection[0].split("=", 1)[1].split(",") if selection else None
+    folds = fold_cases()
+    if only:
+        valid = {"folds", "oracles", "served", "batch", "refusals"} | {c[0] for c in folds}
+        if not METAL:
+            valid.add("multi")
+        for name in only:
+            if name not in valid:
+                sys.exit(f"unknown --only selection {name!r}. Choose from {', '.join(sorted(valid))}")
     base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
     if METAL and os.path.exists(A100):
         a100 = json.load(open(A100))
         print("A100 baseline: " + ", ".join(f"{k} {v.get('rmsd')} / {v.get('plddt')}" for k, v in sorted(a100.items())))
     failed = 0
-    if not only or "folds" in only or any(c[0] in only for c in fold_cases()):
-        for name, inputs, ref in fold_cases():
+    if not only or "folds" in only or any(c[0] in only for c in folds):
+        for name, inputs, ref in folds:
             if only and "folds" not in only and name not in only:
                 continue
             got, want = run_fold(name, inputs, ref), base.get(name)

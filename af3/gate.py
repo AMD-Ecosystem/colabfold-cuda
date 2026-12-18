@@ -244,10 +244,19 @@ def run_defaults_rows():
 
 def main():
     write = "--write" in sys.argv
-    only = next((a.split("=", 1)[1].split(",") for a in sys.argv if a.startswith("--only=")), None)
+    selection = [a for a in sys.argv[1:] if a == "--only" or a.startswith("--only=")]
+    if len(selection) > 1 or "--only" in selection:
+        sys.exit("use one --only=<name>[,<name>...]")
+    only = selection[0].split("=", 1)[1].split(",") if selection else None
+    folds = cases()
+    if only:
+        valid = {"defaults", "served", "batch"} | {key for case in folds for key in case[:2]}
+        for name in only:
+            if name not in valid:
+                sys.exit(f"unknown --only selection {name!r}. Choose from {', '.join(sorted(valid))}")
     base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
     failed = 0
-    for case in cases():
+    for case in folds:
         name, model, inputs, fold, ref = case[:5]
         codes = case[5] if len(case) > 5 else None
         if only and model not in only and name not in only:
