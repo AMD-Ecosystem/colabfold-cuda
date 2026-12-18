@@ -210,11 +210,18 @@ template <int N> __device__ __forceinline__ void cpWait() {
 #define LF_LDSM_EMU __noinline__
 #endif
 #if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 750
+// the row address of 8x8 matrix lane `src` names; TRI_SPIKE_ABLATE >= 2 (dev/spike/tri_attn/ablate.cu, timing only)
+// takes a wrong address computed in place instead of the shuffle
+#if TRI_SPIKE_ABLATE >= 2
+#define LF_LDSM_ROW(a, src) ((a) + (uint32_t)((src) & 7) * 4u)
+#else
+#define LF_LDSM_ROW(a, src) __shfl_sync(~0u, a, src)
+#endif
 __device__ LF_LDSM_EMU void ldsm2Emu(uint32_t* r, uint32_t a) {
   const int lane = threadIdx.x & 31;
 #pragma unroll
   for (int m = 0; m < 2; ++m) {
-    uint32_t row = __shfl_sync(~0u, a, 8 * m + (lane >> 2)) + (lane & 3) * 4;
+    uint32_t row = LF_LDSM_ROW(a, 8 * m + (lane >> 2)) + (lane & 3) * 4;
 #if defined(__HIP__)
     r[m] = *(const __attribute__((address_space(3))) uint32_t*)(size_t)row;
 #else
@@ -226,7 +233,7 @@ __device__ LF_LDSM_EMU void ldsm4Emu(uint32_t* r, uint32_t a) {
   const int lane = threadIdx.x & 31;
 #pragma unroll
   for (int m = 0; m < 4; ++m) {
-    uint32_t row = __shfl_sync(~0u, a, 8 * m + (lane >> 2)) + (lane & 3) * 4;
+    uint32_t row = LF_LDSM_ROW(a, 8 * m + (lane >> 2)) + (lane & 3) * 4;
 #if defined(__HIP__)
     r[m] = *(const __attribute__((address_space(3))) uint32_t*)(size_t)row;
 #else
@@ -238,8 +245,8 @@ __device__ LF_LDSM_EMU void ldsm4tEmu(uint32_t* r, uint32_t a) {
   const int lane = threadIdx.x & 31;
 #pragma unroll
   for (int m = 0; m < 4; ++m) {
-    uint32_t r0 = __shfl_sync(~0u, a, 8 * m + 2 * (lane & 3)) + (lane >> 2) * 2;
-    uint32_t r1 = __shfl_sync(~0u, a, 8 * m + 2 * (lane & 3) + 1) + (lane >> 2) * 2;
+    uint32_t r0 = LF_LDSM_ROW(a, 8 * m + 2 * (lane & 3)) + (lane >> 2) * 2;
+    uint32_t r1 = LF_LDSM_ROW(a, 8 * m + 2 * (lane & 3) + 1) + (lane >> 2) * 2;
     unsigned short lo, hi;
 #if defined(__HIP__)
     lo = *(const __attribute__((address_space(3))) unsigned short*)(size_t)r0;

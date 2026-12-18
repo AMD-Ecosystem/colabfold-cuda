@@ -1831,6 +1831,35 @@ inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, 
   return lnNormHeads(pair, norm, raw, rows, C, heads, pre + ".actNormScale", pre + ".actNormOffset", pre + ".pairBiasProjection", ntr);
 }
 // the pair's row `row` (of C channels) as a float* base in whichever storage PAIR16 says it has
+// Development hook for dev/spike/tri_attn: CF_DUMP_TRI_ATTN=DIR writes the inputs of the fused grid attention's
+// first chunk at calls CF_DUMP_TRI_ATTN_AT and the one after it (counted from 0, default 0), the first
+// CF_DUMP_TRI_ATTN_ROWS rows (default 64), to DIR/call<k>/ in the harness's dump format, and exits after the second.
+inline void dumpTriAttnInputs(const half* qkvg, const half* bias, int stride, int n, int heads, int D, size_t rows) {
+  static const char* dir = getenv("CF_DUMP_TRI_ATTN");
+  if (!dir) return;
+  static int call = 0;
+  static const int at = getenv("CF_DUMP_TRI_ATTN_AT") ? atoi(getenv("CF_DUMP_TRI_ATTN_AT")) : 0;
+  static const size_t want = getenv("CF_DUMP_TRI_ATTN_ROWS") ? atol(getenv("CF_DUMP_TRI_ATTN_ROWS")) : 64;
+  const int k = call++;
+  if (k < at || k > at + 1) return;
+  const size_t r = std::min(rows, want), qCount = r * n * 4 * (size_t)heads * D, bCount = (size_t)heads * n * stride;
+  std::vector<half> hq(qCount), hb(bCount);
+  CK(cudaStreamSynchronize(STREAM));
+  CK(cudaMemcpy(hq.data(), qkvg, qCount * 2, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(hb.data(), bias, bCount * 2, cudaMemcpyDeviceToHost));
+  const std::string out = std::string(dir) + "/call" + std::to_string(k);
+  if (mkdir(out.c_str(), 0755) != 0 && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", out.c_str()); lfExit(1); }
+  auto put = [&](const std::string& name, const void* p, size_t bytes) {
+    FILE* f = fopen((out + "/" + name).c_str(), "wb");
+    if (!f || fwrite(p, 1, bytes, f) != bytes || fclose(f) != 0) { fprintf(stderr, "cannot write %s/%s\n", out.c_str(), name.c_str()); lfExit(1); }
+  };
+  put("qkvg.f16", hq.data(), qCount * 2);
+  put("bias.f16", hb.data(), bCount * 2);
+  const std::string meta = std::to_string(n) + " " + std::to_string(r) + " " + std::to_string(heads) + " " + std::to_string(stride) + "\n";
+  put("meta.txt", meta.data(), meta.size());
+  fprintf(stderr, "dumped grid attention call %d (n %d, %zu of %zu rows) to %s\n", k, n, r, rows, out.c_str());
+  if (k == at + 1) { fflush(stdout); fflush(stderr); _exit(0); }
+}
 // Grid attention over the pair, rows (tr = false) or columns (tr = true), residual added.
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
@@ -1898,6 +1927,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                     false, nullptr, r0 * n, r0 * n + prs);
         else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias);
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
+        if (r0 == (size_t)glo && !f8 && D == 32) dumpTriAttnInputs(qkvgOut, bias, stride, n, heads, D, rows);
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
         if (!tr && !PAIR16 && !outBias) linear<half, float>(gathered, into(pair) + r0 * n * C, prs, Wd, C, pre + ".outputProjection", false, 1.f);

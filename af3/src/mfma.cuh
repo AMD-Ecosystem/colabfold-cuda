@@ -40,6 +40,14 @@ __device__ __forceinline__ lfHalf4 lfHalf4Of(uint32_t lo, uint32_t hi) {
 __device__ __forceinline__ float lfRor8(float v) { return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x128, 0xf, 0xf, true)); }
 // d (the mma.sync C/D fragment, f32) += A (a[0..3]) * B (b0, b1), for both warps of the wavefront at once
 __device__ __forceinline__ void lfMfma16816(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if TRI_SPIKE_ABLATE      // dev/spike/tri_attn/ablate.cu: one MFMA on the fragments as they are - WRONG results, timing only
+  {
+    const lfFloat4 c = {d[0], d[1], d[2], d[3]};
+    const lfFloat4 e = __builtin_amdgcn_mfma_f32_16x16x16f16(lfHalf4Of(b0, b1), lfHalf4Of(a[0], a[2]), c, 0, 0, 0);
+    d[0] = e[0]; d[1] = e[1]; d[2] = e[2]; d[3] = e[3];
+    return;
+  }
+#endif
   const int L = __lane_id();
   const int p = L & 15, j = L >> 4, g = (L >> 2) & 7, t = L & 3, p3 = (L >> 3) & 1, w = L >> 5;
   // the MFMA's A operand: B^T of warp p >> 3, column n = p & 7, k-block j - lane 4n + j of that warp, its b0 and b1
