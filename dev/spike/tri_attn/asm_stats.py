@@ -57,9 +57,9 @@ def largest_loop(body):
     best = (0, 0)
     for i, l in enumerate(body):
         m = re.match(r"^\s*s_(cbranch_\w+|branch)\s+(\.LBB\S+)", l)
-        if m and m.group(2) in labels and labels[m.group(2)] < i:
-            if i - labels[m.group(2)] > best[1] - best[0]:
-                best = (labels[m.group(2)], i)
+        start = labels.get(m.group(2), i) if m else i
+        if start < i and i - start > best[1] - best[0]:
+            best = (start, i)
     return body[best[0] : best[1] + 1]
 
 
@@ -68,8 +68,13 @@ def metadata(lines, name):
     for i, l in enumerate(lines):
         if l.strip() == f".amdhsa_kernel {name}":
             for m in lines[i : i + 80]:
-                for key in ("next_free_vgpr", "next_free_sgpr", "accum_offset", "group_segment_fixed_size",
-                            "private_segment_fixed_size"):
+                for key in (
+                    "next_free_vgpr",
+                    "next_free_sgpr",
+                    "accum_offset",
+                    "group_segment_fixed_size",
+                    "private_segment_fixed_size",
+                ):
                     if m.strip().startswith(f".amdhsa_{key} "):
                         out[key] = m.split()[-1]
                 if m.strip() == ".end_amdhsa_kernel":
@@ -78,7 +83,11 @@ def metadata(lines, name):
 
 
 def show(title, counts):
-    print(title + ": " + "  ".join(f"{k} {counts[k]}" for k in ["total"] + [n for n, _ in CLASSES] + ["other"] if counts[k]))
+    print(
+        title
+        + ": "
+        + "  ".join(f"{k} {counts[k]}" for k in ["total"] + [n for n, _ in CLASSES] + ["other"] if counts[k])
+    )
 
 
 def main():
