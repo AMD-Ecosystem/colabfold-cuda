@@ -57,10 +57,12 @@ CANDIDATE=my_kernel.cu bash dev/spike/tri_attn/build.sh
 ./bench --n=4967 --impl=candidate
 ./bench --n=1208 --impl=candidate --scales=wide --check-rows=8 --no-time
 ./bench --inputs=DUMP_DIR --impl=candidate --no-time        # real activations, see below
+./bench --sweep --impl=candidate                             # awkward sizes and known-answer inputs
 ```
 
 Options: `--rows=R` (default cf-af3's chunk), `--seed=S`, `--check-rows=K` (rows compared against fp64, default 4:
-the first, second, last, and evenly spaced ones), `--warmup=3 --iters=10 --repeats=3`, `--no-time`.
+the first, second, last, and evenly spaced ones), `--case=random|uniform|onekey` (see Correctness),
+`--warmup=3 --iters=10 --repeats=3`, `--no-time`.
 
 Run it on one MI355X with nothing else on that GPU. On a Spur (Slurm-like) cluster that is one job with
 `--gres=gpu:mi355x:1`, a short time limit, building inside the job's container with the toolchain on PATH; the build
@@ -80,7 +82,9 @@ Before anything is timed, `bench` runs the baseline and the chosen implementatio
 
 The bar (constants at the top of `bench.cu`), all on the checked rows against fp64 unless noted:
 
-- relative RMS error at most `4e-3`, and at most 1.5 times the baseline's on the same inputs;
+- relative RMS error at most `4e-3`, and at most 1.5 times the baseline's on the same inputs (but never asked to be
+  below 3 times the f16 storage floor, which matters only where the baseline itself is near that floor: small sizes
+  and the known-answer cases);
 - max abs error at most `2e-2` of max |ref|;
 - no non-finite value anywhere, and relative RMS difference from the baseline over all rows at most `8e-3`.
 
@@ -100,6 +104,20 @@ In a dump of 7MNL (1208 tokens) at the last recycle's 25th pair
 block, q, k, v and gate have standard deviations 1.0 to 1.5 (|x| up to 12), the bias 2.0 to 2.7 (log2 units, mean -3
 to -5.5, |b| up to 19), the scores per query span about 21 in log2 units, and a query's softmax has 9 to 49 effective
 keys of 1208 (the mean of 1 / sum p^2) with a largest weight of 0.26 to 0.57.
+
+Known-answer inputs (`--case=`), which also check the fp64 reference itself (it must match the exact answer to
+1e-12): `uniform` zeroes q and the bias, so every score is equal and the output is `sigmoid(g) * mean_j v`; `onekey`
+sets the bias to -30000 (log2 units) except at one key per query (key `(7 i + 3) mod n` for query `i`), so the softmax
+is exactly one-hot and the output is `sigmoid(g) * v` at that key. The scores stay finite, as cf-af3's always are.
+
+`--sweep` runs the check (no timing) over `n` in {2, 15, 16, 17, 31, 33, 47, 63, 64, 65, 97, 127, 129, 193, 255, 257,
+1000, 1025}, rows in {1, 2, 3, 5, 64} (at most `n`) and four inputs (typical and wide random, uniform, onekey), every
+row checked up to 8: sizes that are not multiples of the baseline's 64-query and 32-key tiles, odd row counts (the
+baseline does two rows a block), and a single row above 192 tokens. (cf-af3's dispatcher sends one row of at most 192
+tokens to a different kernel with f32 scores, `flashSplitHalf`, against whose smaller error the 1.5x rule fails
+f16-score kernels; its triangle attention never launches that case, since a one-row chunk needs more than 256
+tokens.) There is no mask case: cf-af3 calls this kernel only when every token is real, and runs a different kernel
+otherwise.
 
 ### Real activations
 
@@ -129,12 +147,43 @@ of 3 warm-up and 10 timed launches), typical random inputs:
 | 1208 | 434 | 8.650 | 8.637-8.662 | 37.5 | 1.50 | 0.024 |
 | 4967 | 256 | 81.13 | 80.98-81.26 | 39.9 | 1.59 | 1.574 |
 
-The time does not depend on the input values (no data-dependent branch in this form). It matches the kernel in a
+The typical and wide inputs time the same (8.650 and 8.649 ms at 1208 tokens). The time matches the kernel in a
 fold: rocprofv3 on cf-af3 at 4967 tokens gives 81.3 ms per 256 rows (719.0 s over 9120 launches covering
 456 x 4967 rows) and 1.577 s per direction in the trunk.
 
 `--impl=twostage` (the cp.async form cf-af3 takes on NVIDIA, 64-key tiles, speculative softmax; on HIP its copies
 are synchronous) is 116% of the baseline's time at both sizes.
+
+### Against OpenFold3's Triton kernel
+
+`of3_compare.py` runs OpenFold3's Triton triangle attention (`openfold3/core/kernels/triton/evoformer.py`, OpenFold3
+`main` at `398ecac6`, torch 2.14.0+rocm10.1.0, Triton 3.8.0) on the same inputs in the same process, interleaved with
+the baseline (through `libtriattn.so`, built from `pylib.cu`), and checks both against the same fp64 reference. It
+calls the kernel as OpenFold3's `Attention(use_triton_triangle_kernels=True)` does at inference (see its docstring);
+the gate, which OpenFold3 applies afterwards in torch, is timed separately ("gate-only") and is under 3% of the
+baseline's time.
+
+```bash
+python3 dev/spike/tri_attn/of3_compare.py --lib libtriattn.so --n 4967          # torch with ROCm, openfold3 installed
+```
+
+Typical random inputs, one MI355X, 30 interleaved calls each, median, as % of the baseline's time:
+
+| operands | tl.dot precision | 1208 tokens (434 rows) | 4967 tokens (256 rows) | relRMS vs fp64, 4967 |
+|---|---|---:|---:|---:|
+| cf-af3 baseline, f16 | | 8.666 ms (100%) | 81.23 ms (100%) | 1.6e-3 |
+| OpenFold3 Triton, fp16 | ieee | 55.6% | 51.7% | 8.7e-4 |
+| OpenFold3 Triton, bf16 | ieee | 55.0% | 50.5% | 7.5e-3 |
+| OpenFold3 Triton, fp32 | ieee | 98.1% | 102.3% | 1.3e-6 |
+| OpenFold3 Triton, fp32, torch "tf32" setting | bf16x3 | 104.1% | 106.9% | 4.9e-6 |
+
+The like-for-like comparison is fp16: the same 2-byte operands and matrix instruction class, and the same values cf-af3
+reads (so the same oracle applies without input rounding). There OpenFold3's kernel takes about half the baseline's
+time and is more accurate (it keeps scores and the running sum in f32). bf16 is as fast, but rounding cf-af3's f16
+inputs and the natural-log bias to bf16 costs several times the error (2.3e-3 to 2.7e-3 against the fp64 result of its
+own bf16 inputs, 3.4e-3 to 7.5e-3 against the f16 inputs on typical and real inputs), which this harness's bar
+rejects. OpenFold3's own inference default is fp32 operands with fp32 matmul precision "high", which resolves to the
+bf16x3 dot on gfx950 (torch treats "high" as its tf32 setting): about the baseline's time.
 
 ## Where the baseline's time goes
 

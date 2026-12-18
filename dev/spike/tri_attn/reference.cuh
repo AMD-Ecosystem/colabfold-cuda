@@ -1,6 +1,7 @@
 // Inputs, the fp64 reference and the error metrics for the triangle attention harness (bench.cu).
 #pragma once
 #include "tri_attn.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -45,6 +46,23 @@ __global__ void fillBiasK(__half* p, size_t count, int n, int stride, float sd, 
     p[i] = (int)(i % stride) < n ? __float2half(sd * normalAt(seed, i)) : __float2half(0.f);
 }
 
+// Inputs with a known answer (bench --case=):
+//   uniform: q = 0 and bias = 0, so every score is 0 and out = sigmoid(g) * mean_j v
+//   onekey:  bias -30000 (log2 units) except at key oneKey(i, n), so the softmax is exactly one-hot there and
+//            out = sigmoid(g) * v[oneKey]; the scores stay finite, as cf-af3's always are
+__host__ __device__ inline int oneKey(int i, int n) { return (int)((7ll * i + 3) % n); }
+constexpr float ONE_KEY_OFF = -30000.f;
+__global__ void zeroQK(__half* qkvg, size_t positions, int W) {
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < positions * W; i += (size_t)gridDim.x * blockDim.x)
+    qkvg[(i / W) * 4 * W + i % W] = __float2half(0.f);
+}
+__global__ void fillBiasConstK(__half* p, size_t count, int n, int stride, bool oneKeyOn) {
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < count; i += (size_t)gridDim.x * blockDim.x) {
+    const int j = (int)(i % stride), q = (int)((i / stride) % n);
+    p[i] = __float2half(j >= n || !oneKeyOn || j == oneKey(q, n) ? 0.f : ONE_KEY_OFF);
+  }
+}
+
 // One block a (checked row, head, query): each of its 64 threads keeps an online softmax over its share of the keys
 // in fp64, then thread 0 merges them. ref is [checked rows][n][W].
 constexpr int REF_THREADS = 64;
@@ -80,6 +98,24 @@ __global__ void __launch_bounds__(REF_THREADS) refTriAttnK(const __half* qkvg, c
   }
   const double g = (double)__half2float(row[(size_t)i * 4 * W + 3 * W + h * D + tid]);
   ref[((size_t)c * n + i) * W + h * D + tid] = o / L / (1.0 + exp(-g));
+}
+
+// the exact answer of the uniform and onekey cases from the checked rows' q/k/v/gate ([k][n][4W]): [k][n][W]
+inline std::vector<double> knownAnswer(bool oneKeyOn, const std::vector<__half>& x, size_t k, int n, int heads) {
+  const size_t W = (size_t)heads * TRI_HEAD_DIM;
+  std::vector<double> out(k * n * W), mean(W);
+  auto at = [&](size_t r, size_t j, int role, size_t e) { return (double)__half2float(x[((r * n + j) * 4 + role) * W + e]); };
+  for (size_t r = 0; r < k; ++r) {
+    std::fill(mean.begin(), mean.end(), 0.0);
+    for (int j = 0; j < n; ++j)
+      for (size_t e = 0; e < W; ++e) mean[e] += at(r, j, 2, e) / n;
+    for (int i = 0; i < n; ++i)
+      for (size_t e = 0; e < W; ++e) {
+        const double v = oneKeyOn ? at(r, oneKey(i, n), 2, e) : mean[e];
+        out[(r * n + i) * W + e] = v / (1.0 + std::exp(-at(r, i, 3, e)));
+      }
+  }
+  return out;
 }
 
 struct ErrStats {
