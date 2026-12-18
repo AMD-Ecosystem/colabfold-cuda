@@ -15,6 +15,8 @@ constexpr double TOL_REL_RMS = 4e-3;
 constexpr double TOL_MAX_REL = 2e-2;
 constexpr double TOL_VS_BASELINE_ERR = 1.5;
 constexpr double TOL_VS_BASELINE_REL_RMS = 2 * TOL_REL_RMS;
+constexpr double TOL_FLOOR_MULT = 3;          // the 1.5x-baseline rule never asks for less than 3x the f16 floor
+constexpr double TOL_ORACLE_KNOWN = 1e-12;    // the fp64 reference against a known-answer case's exact result
 constexpr double PEAK_F16_TFLOPS = 2500.0;   // MI355X dense FP16 matrix, spec sheet
 
 using Impl = std::function<void(const TriAttnArgs&)>;
@@ -44,14 +46,16 @@ static const std::map<std::string, std::pair<Impl, const char*>>& impls() {
 struct Options {
   int n = 1208, heads = 4, warmup = 3, iters = 10, repeats = 3, checkRows = 4;
   long rows = -1;              // -1: cf-af3's chunk for n
-  std::string impl = "baseline", inputs, scales = "typical";
+  std::string impl = "baseline", inputs, scales = "typical", inputCase = "random";
   uint64_t seed = 1;
-  bool time = true;
+  bool time = true, sweep = false;
 };
 static void usage() {
   fprintf(stderr,
           "bench --n=N [--rows=R] [--impl=baseline|twostage|candidate] [--scales=typical|wide] [--inputs=DUMP_DIR]\n"
-          "      [--seed=S] [--check-rows=K] [--warmup=W] [--iters=I] [--repeats=P] [--no-time]\n");
+          "      [--case=random|uniform|onekey] [--seed=S] [--check-rows=K] [--warmup=W] [--iters=I] [--repeats=P]\n"
+          "      [--no-time]\n"
+          "bench --sweep [--impl=...]     correctness only, over awkward sizes and every input case\n");
   exit(1);
 }
 static Options parse(int argc, char** argv) {
@@ -72,11 +76,17 @@ static Options parse(int argc, char** argv) {
     else if (const char* v = val("--warmup")) o.warmup = atoi(v);
     else if (const char* v = val("--iters")) o.iters = atoi(v);
     else if (const char* v = val("--repeats")) o.repeats = atoi(v);
+    else if (const char* v = val("--case")) o.inputCase = v;
     else if (!strcmp(s, "--no-time")) o.time = false;
+    else if (!strcmp(s, "--sweep")) o.sweep = true;
     else { fprintf(stderr, "unknown argument %s\n", s); usage(); }
   }
   if (!impls().count(o.impl)) { fprintf(stderr, "unknown --impl=%s\n", o.impl.c_str()); usage(); }
   if (o.scales != "typical" && o.scales != "wide") { fprintf(stderr, "unknown --scales=%s\n", o.scales.c_str()); usage(); }
+  if (o.inputCase != "random" && o.inputCase != "uniform" && o.inputCase != "onekey") {
+    fprintf(stderr, "unknown --case=%s\n", o.inputCase.c_str()); usage();
+  }
+  if (o.inputCase != "random" && !o.inputs.empty()) { fprintf(stderr, "--case applies to generated inputs only\n"); usage(); }
   return o;
 }
 // cf-af3's rows a launch with memory to spare (pairtrack.cuh: max(256, 2^19 / n), at most n)
@@ -113,11 +123,17 @@ static Problem makeProblem(const Options& o) {
     const InputScales s = scalesFor(o.scales);
     fillQkvgK<<<4096, 256>>>(p.qkvg, rows * n * 4 * W, W, s, o.seed);
     fillBiasK<<<4096, 256>>>(p.bias, p.biasCount, n, stride, s.bias, o.seed * 7919 + 1);
+    if (o.inputCase == "uniform") zeroQK<<<4096, 256>>>(p.qkvg, rows * n, W);
+    if (o.inputCase != "random") fillBiasConstK<<<4096, 256>>>(p.bias, p.biasCount, n, stride, o.inputCase == "onekey");
     HK(hipGetLastError());
   }
   HK(hipDeviceSynchronize());
   p.args = {p.qkvg, p.bias, stride, nullptr, n, heads, rows, 1.f / sqrtf((float)TRI_HEAD_DIM), STREAM};
   return p;
+}
+static void freeProblem(Problem& p) {
+  for (__half* b : {p.qkvg, p.bias, p.outBase, p.outImpl}) HK(hipFree(b));
+  p = Problem{};
 }
 static void launch(const Impl& f, TriAttnArgs a, __half* out) {
   a.out = out;
@@ -163,8 +179,26 @@ static void printErr(const char* what, const ErrStats& s) {
 static bool passes(const ErrStats& s) {
   return s.nonFinite == 0 && s.relRms <= TOL_REL_RMS && s.maxAbs <= TOL_MAX_REL * s.refMaxAbs;
 }
+struct CheckResult {
+  std::vector<int> rows;
+  ErrStats floor, baseRef, vsRef, vsBase;
+  double oracleVsKnown = 0;     // max |oracle - exact| / max |exact| for the uniform and onekey cases
+  double relBar = 0;            // the relRMS this implementation had to meet
+  bool deterministic = false, ok = false;
+};
+// the reference against the exact answer of a known-answer case: max |difference| / max |exact|
+static double oracleVsKnown(const Options& o, const Problem& p, const std::vector<int>& rows, const std::vector<double>& ref) {
+  if (o.inputCase == "random") return 0;
+  const size_t perRow = (size_t)p.args.n * 4 * p.args.heads * TRI_HEAD_DIM;
+  const std::vector<__half> x = gatherRows(fetch(p.qkvg, p.args.rows * perRow), rows, perRow);
+  const std::vector<double> exact = knownAnswer(o.inputCase == "onekey", x, rows.size(), p.args.n, p.args.heads);
+  double d = 0, m = 0;
+  for (size_t i = 0; i < exact.size(); ++i) { d = std::max(d, std::fabs(ref[i] - exact[i])); m = std::max(m, std::fabs(exact[i])); }
+  return d / m;
+}
 // Correctness first: the implementation against fp64 on the checked rows, and against the baseline everywhere
-static bool check(const Options& o, Problem& p, const Impl& impl) {
+static CheckResult check(const Options& o, Problem& p, const Impl& impl) {
+  CheckResult c;
   const size_t perRow = (size_t)p.args.n * p.args.heads * TRI_HEAD_DIM;
   launch(impls().at("baseline").first, p.args, p.outBase);
   launch(impl, p.args, p.outImpl);
@@ -172,25 +206,62 @@ static bool check(const Options& o, Problem& p, const Impl& impl) {
   const std::vector<__half> base = fetch(p.outBase, p.outCount), mine = fetch(p.outImpl, p.outCount);
   launch(impl, p.args, p.outImpl);
   HK(hipDeviceSynchronize());
-  const bool deterministic = fetch(p.outImpl, p.outCount) == mine;
-  const std::vector<int> rows = checkedRows(p.args.rows, o.checkRows);
-  const std::vector<double> ref = reference(p, rows);
-  printf("correctness: %zu checked rows (", rows.size());
-  for (int r : rows) printf(" %d", r);
-  printf(" ) of %zu, every query and head\n", p.args.rows);
-  printErr("f16 storage floor", f16Floor(ref));
-  const ErrStats baseRef = compareToRef(gatherRows(base, rows, perRow), ref);
-  printErr("baseline vs fp64", baseRef);
-  const ErrStats vsRef = compareToRef(gatherRows(mine, rows, perRow), ref), vsBase = compareWhole(mine, base);
-  printErr((o.impl + " vs fp64").c_str(), vsRef);
-  printErr((o.impl + " vs baseline, all rows").c_str(), vsBase);
-  printf("  %s repeat run identical: %s\n", o.impl.c_str(), deterministic ? "yes" : "NO");
-  const bool ok = passes(vsRef) && vsRef.relRms <= TOL_VS_BASELINE_ERR * baseRef.relRms && vsBase.nonFinite == 0 &&
-                  vsBase.relRms <= TOL_VS_BASELINE_REL_RMS;
-  printf("CHECK %s: vs fp64 relRMS <= %.1e and <= %.2g x the baseline's (%.3e), maxAbs/max|ref| <= %.1e; vs baseline "
-         "relRMS <= %.1e; headroom %.2fx on relRMS\n", ok ? "PASS" : "FAIL", TOL_REL_RMS, TOL_VS_BASELINE_ERR, baseRef.relRms,
-         TOL_MAX_REL, TOL_VS_BASELINE_REL_RMS, std::min(TOL_REL_RMS, TOL_VS_BASELINE_ERR * baseRef.relRms) / vsRef.relRms);
-  return ok;
+  c.deterministic = fetch(p.outImpl, p.outCount) == mine;
+  c.rows = checkedRows(p.args.rows, o.checkRows);
+  const std::vector<double> ref = reference(p, c.rows);
+  c.oracleVsKnown = oracleVsKnown(o, p, c.rows, ref);
+  c.floor = f16Floor(ref);
+  c.baseRef = compareToRef(gatherRows(base, c.rows, perRow), ref);
+  c.vsRef = compareToRef(gatherRows(mine, c.rows, perRow), ref);
+  c.vsBase = compareWhole(mine, base);
+  // no worse than 1.5x the baseline, where that is above 3x the storage floor (small sizes and the known-answer
+  // cases put the baseline itself near the floor)
+  c.relBar = std::min(TOL_REL_RMS, std::max(TOL_VS_BASELINE_ERR * c.baseRef.relRms, TOL_FLOOR_MULT * c.floor.relRms));
+  c.ok = passes(c.vsRef) && c.vsRef.relRms <= c.relBar && c.vsBase.nonFinite == 0 &&
+         c.vsBase.relRms <= TOL_VS_BASELINE_REL_RMS && c.oracleVsKnown <= TOL_ORACLE_KNOWN;
+  return c;
+}
+static void printCheck(const Options& o, const Problem& p, const CheckResult& c) {
+  printf("correctness: %zu checked rows (", c.rows.size());
+  for (int r : c.rows) printf(" %d", r);
+  printf(" ) of %zu, every query and head; inputs %s\n", p.args.rows, o.inputCase.c_str());
+  if (o.inputCase != "random") printf("  fp64 reference vs the exact answer: max diff / max %.3e\n", c.oracleVsKnown);
+  printErr("f16 storage floor", c.floor);
+  printErr("baseline vs fp64", c.baseRef);
+  printErr((o.impl + " vs fp64").c_str(), c.vsRef);
+  printErr((o.impl + " vs baseline, all rows").c_str(), c.vsBase);
+  printf("  %s repeat run identical: %s\n", o.impl.c_str(), c.deterministic ? "yes" : "NO");
+  printf("CHECK %s: vs fp64 relRMS <= %.3e (min of %.1e and max(%.2g x baseline %.3e, %.0f x floor)), maxAbs/max|ref| <= "
+         "%.1e; vs baseline relRMS <= %.1e; headroom %.2fx on relRMS\n", c.ok ? "PASS" : "FAIL", c.relBar, TOL_REL_RMS,
+         TOL_VS_BASELINE_ERR, c.baseRef.relRms, TOL_FLOOR_MULT, TOL_MAX_REL, TOL_VS_BASELINE_REL_RMS,
+         c.relBar / c.vsRef.relRms);
+}
+// correctness only, over sizes that are not multiples of any tile (and a few that are) and every input case
+static int sweep(Options o) {
+  const int ns[] = {2, 15, 16, 17, 31, 33, 47, 63, 64, 65, 97, 127, 129, 193, 255, 257, 1000, 1025};
+  const long rowsList[] = {1, 2, 3, 5, 64};
+  const char* cases[][2] = {{"random", "typical"}, {"random", "wide"}, {"uniform", "typical"}, {"onekey", "typical"}};
+  int failed = 0, total = 0;
+  printf("SWEEP %s: n x rows x case, every row checked (at most 8)\n", o.impl.c_str());
+  for (int n : ns)
+    for (long rows : rowsList)
+      for (auto& kase : cases) {
+        // (one row of at most 192 tokens goes to another kernel, flashSplitHalf, with f32 scores; cf-af3's triangle
+        // attention never launches it, since a chunk of one row needs n > 256)
+        if (rows == 1 && n <= 192) continue;
+        o.n = n; o.rows = std::min<long>(rows, n); o.inputCase = kase[0]; o.scales = kase[1];
+        o.checkRows = (int)std::min<long>(o.rows, 8);
+        Problem p = makeProblem(o);
+        const CheckResult c = check(o, p, impls().at(o.impl).first);
+        failed += !c.ok; ++total;
+        printf("%s n %5d rows %3zu %-7s %-7s: relRMS %.3e (bar %.3e) baseline %.3e  maxAbs/max|ref| %.3e  vs baseline "
+               "%.3e  oracle-vs-exact %.1e  %s\n", c.ok ? "ok  " : "FAIL", n, p.args.rows, kase[0], kase[1], c.vsRef.relRms,
+               c.relBar, c.baseRef.relRms, c.vsRef.maxAbs / c.vsRef.refMaxAbs, c.vsBase.relRms, c.oracleVsKnown,
+               c.deterministic ? "" : "NONDETERMINISTIC");
+        freeProblem(p);
+      }
+  printf("SWEEP %s: %d of %d failed\n", failed ? "FAIL" : "PASS", failed, total);
+  return failed ? 2 : 0;
 }
 
 struct Timing { std::vector<float> ms; };
@@ -235,11 +306,15 @@ int main(int argc, char** argv) {
   const Options o = parse(argc, argv);
   hipDeviceProp_t prop;
   HK(hipGetDeviceProperties(&prop, 0));
+  printf("device %s (%s, %d CUs)  impl %s: %s\n", prop.name, prop.gcnArchName, prop.multiProcessorCount, o.impl.c_str(),
+         impls().at(o.impl).second);
+  if (o.sweep) return sweep(o);
   Problem p = makeProblem(o);
-  printf("device %s (%s, %d CUs)  n %d  rows %zu  heads %d  D %d  inputs %s  impl %s: %s\n", prop.name, prop.gcnArchName,
-         prop.multiProcessorCount, p.args.n, p.args.rows, p.args.heads, TRI_HEAD_DIM,
-         o.inputs.empty() ? (o.scales + " random").c_str() : o.inputs.c_str(), o.impl.c_str(), impls().at(o.impl).second);
-  if (!check(o, p, impls().at(o.impl).first)) {
+  printf("n %d  rows %zu  heads %d  D %d  inputs %s\n", p.args.n, p.args.rows, p.args.heads, TRI_HEAD_DIM,
+         o.inputs.empty() ? (o.inputCase + " " + o.scales).c_str() : o.inputs.c_str());
+  const CheckResult c = check(o, p, impls().at(o.impl).first);
+  printCheck(o, p, c);
+  if (!c.ok) {
     printf("not timed: the correctness check failed\n");
     return 2;
   }
