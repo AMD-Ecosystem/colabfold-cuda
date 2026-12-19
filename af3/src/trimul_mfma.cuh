@@ -1,18 +1,18 @@
-// Three LayerNorm-then-project kernels of the pair stack at C = 128 on CDNA's matrix cores in their own operand
+// Four projection kernels of the pair stack's triangle layers at C = 128 on CDNA's matrix cores in their own operand
 // layouts, where elsewhere they run on the mma.sync fragment layouts (mfma.cuh), whose gathers cost most of their time:
 //   triInK, the triangle multiplication's input stage (fusedtriangle.cuh's triInK contract): a, b = projection *
 //     sigmoid(gate) * mask, written channel-major over the padded plane, and the gating linear t2 row-major;
 //   gridInK, the triangle attention's input projection (gridInK's contract there, its AF3 form): q, k, v and the gate,
 //     row-major, for a window of the call's rows, and with `bias` the pair bias of every row in the attention's layout;
-//   triOutK, the triangle multiplication's output stage (triOutPK's contract): pair += (LN(prod) Wout) * sigmoid(t2),
-//     described where it is defined.
+//   triOutK, the triangle multiplication's output stage (triOutPK's contract): pair += (LN(prod) Wout) * sigmoid(t2);
+//   gridOutK, the triangle attention's output projection (gridOutK's contract there): pair += gathered Wout (+ bias).
+// triOutK and gridOutK are described where they are defined; the rest of this comment is about the first two.
 //
-// The weights stay in registers. A workgroup is eight wavefronts, each owning up to five 16-column tiles of the
-// output (5 tiles x 4 k-blocks of 32 = 80 VGPRs a lane):
+// The weights stay in registers. A workgroup is eight wavefronts, each owning five 16-column tiles of the output (5
+// tiles x 4 k-blocks of 32 = 80 VGPRs a lane):
 //   triInK:  wavefront w has a and b's channels 16w .. 16w + 15 (the projection's a and b columns, then their gates'),
 //            and t2's columns 16w .. 16w + 15;
-//   gridInK: wavefront w has q/k/v/gate columns 64w .. 64w + 63, and every wavefront the 16-column bias projection;
-//   triOutK: wavefront w has output channels 16w .. 16w + 15.
+//   gridInK: wavefront w has q/k/v/gate columns 64w .. 64w + 63, and every wavefront the 16-column bias projection.
 // The workgroup is persistent: it loads its weights once, then takes tiles of ROWS rows. For each tile all 512 threads
 // LayerNorm the rows into LDS (f16, rows padded to 272 bytes so that the MFMA operand reads are conflict-free); then
 // every wavefront multiplies each 16-row block by its tiles. The next tile's rows are loaded into registers while the
@@ -504,6 +504,69 @@ __global__ void __launch_bounds__(THREADS) triOutK(const __hip_bfloat16* __restr
   }
 }
 
+// gridOutK: pair[(r, s)] += gathered[q] Wout (+ ob) for a call's rows q (Q = q0 + q = r n + s; the pair (s, r) when tr),
+// gathered row-major f16, the pair bf16 or f32. No LayerNorm and no cross-lane work: each wavefront walks 16-row blocks
+// on its own with all of Wout in registers (8 tiles, 128 VGPRs), its X^T operands loaded straight from gathered (lane
+// (p, g) reads 16 bytes of row p). The output is D^T = W^T X^T, as triOutK's: the residual's read-modify-write is 8
+// bytes a lane a tile (16 for an f32 pair). The weights are triOutK's packing (tile w at wavefront slot w).
+// Each 32-deep product starts from zero and is added to the accumulator in f32: accumulating through the MFMA's own C
+// operand measured 1.056 times the mma.sync form's error on an f32 pair at 4967 tokens, and up to 1.46 times it on
+// single rows; from zero it is 0.963 times, for 6% to 12% more time. (The other kernels here accumulate through C:
+// their error is the LayerNorm's f16 rounding, which hides it.)
+__device__ __forceinline__ float4v mmaAdd(half8v a, half8v b, float4v c) {
+  const float4v zero = {};
+#if LF_MFMATRI == 1   // (each 16-deep half from zero too: chained, the emulated gfx942 measured 1.09 times the error)
+  const half4v alo = __builtin_shufflevector(a, a, 0, 1, 2, 3), ahi = __builtin_shufflevector(a, a, 4, 5, 6, 7);
+  const half4v blo = __builtin_shufflevector(b, b, 0, 1, 2, 3), bhi = __builtin_shufflevector(b, b, 4, 5, 6, 7);
+  c += __builtin_amdgcn_mfma_f32_16x16x16f16(alo, blo, zero, 0, 0, 0);
+  return c + __builtin_amdgcn_mfma_f32_16x16x16f16(ahi, bhi, zero, 0, 0, 0);
+#else
+  return c + mma(a, b, zero);
+#endif
+}
+constexpr int GO_WAVES = 4, GO_THREADS = GO_WAVES * WAVE, GO_TILES = C / 16;
+
+template <class PT>
+__global__ void __launch_bounds__(GO_THREADS) gridOutK(const _Float16* __restrict__ gathered, GridRows rm,
+    const _Float16* __restrict__ packed, const float* __restrict__ ob, PT* __restrict__ pair) {
+  const int lane = threadIdx.x & (WAVE - 1), wave = threadIdx.x / WAVE, p = lane & 15, g = lane >> 4;
+  half8v w[GO_TILES][KB];
+#pragma unroll
+  for (int t = 0; t < GO_TILES; ++t) {
+#pragma unroll
+    for (int kb = 0; kb < KB; ++kb)
+      w[t][kb] = *reinterpret_cast<const half8v*>(packed + (t * TILES * KB + kb) * FRAG_HALVES + lane * 8);
+  }
+  const unsigned blocks = (rm.rows + 15) / 16, stride = gridDim.x * GO_WAVES;
+  for (unsigned b = blockIdx.x * GO_WAVES + wave; b < blocks; b += stride) {
+    const unsigned q = 16 * b + p;
+    const int pr = rm.pairOf(q);
+    half8v x[KB] = {};
+    Pair4<PT> old[GO_TILES];
+    if (pr >= 0) {
+#pragma unroll
+      for (int kb = 0; kb < KB; ++kb) x[kb] = *reinterpret_cast<const half8v*>(gathered + (size_t)q * C + 32 * kb + 8 * g);
+#pragma unroll
+      for (int t = 0; t < GO_TILES; ++t) old[t].load(pair + (size_t)pr * C + 16 * t + 4 * g);
+    }
+    float4v acc[GO_TILES] = {};
+#pragma unroll
+    for (int t = 0; t < GO_TILES; ++t) {
+#pragma unroll
+      for (int kb = 0; kb < KB; ++kb) acc[t] = mmaAdd(w[t][kb], x[kb], acc[t]);
+    }
+    if (pr < 0) continue;
+#pragma unroll
+    for (int t = 0; t < GO_TILES; ++t) {
+      const int c = 16 * t + 4 * g;
+      const float4 bias = ob ? *reinterpret_cast<const float4*>(ob + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+      const float o[4] = {old[t].at(0) + (acc[t][0] + bias.x), old[t].at(1) + (acc[t][1] + bias.y),
+                          old[t].at(2) + (acc[t][2] + bias.z), old[t].at(3) + (acc[t][3] + bias.w)};
+      Pair4<PT>::store(pair + (size_t)pr * C + c, o);
+    }
+  }
+}
+
 // A weight pair packed for one of the kernels, made once a pair and kept (5 C^2 halves, 160 KiB)
 template <Kind KIND>
 inline const _Float16* packedWeights(const half* w0, const half* w1) {
@@ -522,10 +585,10 @@ inline const _Float16* packedWeights(const half* w0, const half* w1) {
 }
 // the workgroups a persistent launch of `kernel` keeps resident on this GPU
 template <class K>
-inline unsigned residentGroups(K kernel) {
+inline unsigned residentGroups(K kernel, int threads = THREADS) {
   int d, cus, perCu = 0;
   CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, d));
-  CK(hipOccupancyMaxActiveBlocksPerMultiprocessor(&perCu, kernel, THREADS, 0));
+  CK(hipOccupancyMaxActiveBlocksPerMultiprocessor(&perCu, kernel, threads, 0));
   return (unsigned)(std::max(1, perCu) * cus);
 }
 
@@ -608,11 +671,31 @@ inline bool triOutRun(const __hip_bfloat16* prod, const float* cnScale, const fl
 #endif
   return true;
 }
+// gridOutRaw's C 128 form on the matrix cores (ob the output projection's bias, or null); false where it does not apply
+inline bool gridOutRun(const half* gathered, const half* wout, const float* ob, float* pair, bool pairBf16, int n,
+                       size_t q0, size_t rows, bool tr) {
+  if (n <= 0 || (size_t)n * n > INT_MAX || q0 + rows > (size_t)n * n) return false;
+  if (rows == 0) return true;
+  const _Float16* packed = packedWeights<TRI_OUT>(wout, wout);
+  const GridRows rm{n, (unsigned)q0, (unsigned)rows, tr};
+  const unsigned groups = (unsigned)((rows + 15) / 16 / GO_WAVES + 1);
+#ifdef MFMATRI_LAUNCH
+  static const unsigned slots = residentGroups(gridOutK<__hip_bfloat16>, GO_THREADS);
+  const unsigned grid = std::min(slots, groups);
+  const _Float16* g = reinterpret_cast<const _Float16*>(gathered);
+  if (pairBf16)
+    gridOutK<__hip_bfloat16><<<grid, GO_THREADS, 0, STREAM>>>(g, rm, packed, ob, reinterpret_cast<__hip_bfloat16*>(pair));
+  else
+    gridOutK<float><<<grid, GO_THREADS, 0, STREAM>>>(g, rm, packed, ob, pair);
+#endif
+  return true;
+}
 }  // namespace mfmatri
 #else
 namespace mfmatri {     // (NVIDIA GPUs: never taken)
 template <class... A> inline bool triInRun(A&&...) { return false; }
 template <class... A> inline bool gridInRun(A&&...) { return false; }
 template <class... A> inline bool triOutRun(A&&...) { return false; }
+template <class... A> inline bool gridOutRun(A&&...) { return false; }
 }  // namespace mfmatri
 #endif
