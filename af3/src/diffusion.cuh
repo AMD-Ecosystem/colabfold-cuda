@@ -1386,9 +1386,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (tc.pn16 && tc.oneBlock) refreshBlockBias(b, n);
       else if (tc.pn16 && b % perSuper == 0 && b / perSuper >= tc.kept) refreshSuperBlockBias(b / perSuper, n);
       if (shardedQ) { FLASH_QLO = sh::DLO; FLASH_QHI = sh::DLO + sh::DROWS; FLASH_BIAS_ROWS = sh::DROWS; }
-      if (!shardedQ || sh::DROWS)
-        flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
-                        1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
+      const float* keyMask = MASK_ALL_ONES ? nullptr : maskRows;
+      const float* qBias = kqNorm ? nullptr : W(B + ".qBias");
+      // (an MI350-series GPU, one GPU's whole query range, no mask: flash_mfma.cuh's kernel on the matrix cores' own
+      // layouts)
+      if (!shardedQ && !keyMask && D == 48 && tc.stride % 8 == 0 && mfmaa::tokenReady())
+        mfmaa::tokenRun(qkvg, tc.biasHalf[b], tc.stride, qBias, o, n, heads, NS, 1.f / sqrtf((float)D));
+      else if (!shardedQ || sh::DROWS)
+        flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, keyMask, o, n, heads, D, 0, NS, false, 1.f / sqrtf((float)D), qBias);
       FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
       if (shardedQ && !tok) {   // every rank's query rows of o, each sample's
         mg::fence();
