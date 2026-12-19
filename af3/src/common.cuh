@@ -110,6 +110,10 @@ struct ProcessSettings {
                                  // (transition_mfma.cuh)
   bool noMfmaTokenAttn = false;  // --no-mfma-token-attn: flashGridHalf for the diffusion token attention on gfx950 too
                                  // (flash_mfma.cuh)
+  // and the triangle layers' projections (trimul_mfma.cuh): --no-mfma-trimul-in keeps triInK for the triangle
+  // multiplication's input, --no-mfma-trimul-out triOutPK for its output, --no-mfma-grid-in and --no-mfma-grid-out
+  // gridInK and gridOutK for the grid attention's input and output projections, on gfx950 too
+  bool noMfmaTriIn = false, noMfmaTriOut = false, noMfmaGridIn = false, noMfmaGridOut = false;
 #endif
 };
 inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)
@@ -133,6 +137,10 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
     else if (!strcmp(argv[i], "--no-mfma-attn")) s.noMfmaAttn = true;
     else if (!strcmp(argv[i], "--no-mfma-transition")) s.noMfmaTransition = true;
     else if (!strcmp(argv[i], "--no-mfma-token-attn")) s.noMfmaTokenAttn = true;
+    else if (!strcmp(argv[i], "--no-mfma-trimul-in")) s.noMfmaTriIn = true;
+    else if (!strcmp(argv[i], "--no-mfma-trimul-out")) s.noMfmaTriOut = true;
+    else if (!strcmp(argv[i], "--no-mfma-grid-in")) s.noMfmaGridIn = true;
+    else if (!strcmp(argv[i], "--no-mfma-grid-out")) s.noMfmaGridOut = true;
 #endif
     else argv[kept++] = argv[i];
   }
