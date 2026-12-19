@@ -216,7 +216,11 @@ inline bool towerResident(const std::string& w) { return M.isResident(towerKey(w
 // The copy is 1 byte a weight beside the tower's own (6.4 GB for ESM-C 6B), so it is made only where the card has room
 // for all of it, decided once a model for the whole tower (towerFp8Decide) - a fold never mixes the two forms.
 inline bool towerFp8Possible() {
+#if defined(__HIP__)
+  return false;     // (AMD GPUs: the f16 tower until its e4m3 copy is checked in hipBLASLt's formats)
+#else
   return FAST && !proc().noFp8 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && ccOf() >= 89;
+#endif
 }
 inline int TOWER_FP8 = -1;                      // -1 undecided, 0 the f16 tower, 1 the e4m3 copy
 // sw[o] = max_i |w(o, i)| / 448, w f16 [in][out] (a column a thread: coalesced across the warp)

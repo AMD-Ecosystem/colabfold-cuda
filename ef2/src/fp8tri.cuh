@@ -40,8 +40,8 @@ inline const W& tiles8(const std::string& Tn, int C) {
 // the 783-token trunk 649 ms against 663 at 8 warps whole and 697 at the f16 kernel's 16-warp rounds), every form the
 // same 32 KB; the others stay for the next card's measurement
 inline int form() { return (int)TILES4; }
-// does the e4m3 form run here: an FP8 card (fp8Tensor) and 256 channels
-inline bool applies(int C) { return fp8Tensor() && C == 256 && fitsSmem(triIn8Smem256(form())); }
+// does the e4m3 form run here: a card with the hand-written e4m3 MMAs (fp8Mma: an FP8 NVIDIA card) and 256 channels
+inline bool applies(int C) { return fp8Mma() && C == 256 && fitsSmem(triIn8Smem256(form())); }
 // triIn256's call on e4m3 MMAs: a, b and t2 e4m3 planes; false where the form does not apply
 inline bool triIn(const std::string& Tn, const float* pair, const float* mask, const float* lnScale,
                   const float* lnOffset, F8* a, F8* b, F8* t2, int n, int np, size_t cs, RectMap rm, int C) {
