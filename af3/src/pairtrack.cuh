@@ -2035,8 +2035,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
     }
     T* gathered = scratch<T>("grid.gathered", prs * Wd);
-    flashGrid<T>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D,
-                 r0, rows, tr, scale);       // (no mask when every token is real: the unmasked kernel)
+    const float* keyMask = MASK_ALL_ONES ? nullptr : mask;
+    bool done = false;
+    if constexpr (std::is_same_v<T, half>) {
+      // (an MI350-series GPU, the template stack's 16-wide heads with no mask: flash_mfma.cuh's kernel on the matrix
+      // cores' own layouts; it has no mask path)
+      if (D == 16 && !keyMask && stride % 8 == 0 && mfmaa::templateReady()) {
+        mfmaa::templateRun(qkvgOut, bias, stride, gathered, n, heads, rows, scale);
+        done = true;
+      }
+    }
+    if (!done)
+      flashGrid<T>(qkvgOut, bias, stride, keyMask, gathered, n, heads, D,
+                   r0, rows, tr, scale);       // (no mask when every token is real: the unmasked kernel)
     if (!tr && !outBias) {
       linearIntoPairRows<T>(gathered, into(pair), r0 * n, prs, Wd, C, pre + ".outputProjection");
       continue;

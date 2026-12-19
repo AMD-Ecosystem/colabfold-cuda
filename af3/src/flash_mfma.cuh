@@ -74,6 +74,10 @@ using GridConfig = Config<32, 4, 2, 2, 8>;
 // time: 4 x 2 queries 103 / 105, 4 x 1 95 / 123, 8 x 1 105 / 108, 32-key tiles 119 / 113, 128-key tiles 143 / 116,
 // query-tile groups of 8 or 32 99-100 / 106-109.
 using TokenConfig = Config<48, 8, 2, 2, 1>;
+// The template stack's triangle attention (head width 16). Measured on an MI355X at 1,208 / 4,967 tokens (434 / 256
+// rows), in % of this one's time: 4 x 4 queries 98 / 99, 8 x 2 108 / 108, 128-key tiles 106 / 103, 8 x 2 with 128-key
+// tiles 109 / 104, 4 x 4 with 128-key tiles 134 / 124, query-tile groups of 1 (8 x 2) 108 / 114, 32-key tiles 112 / 122.
+using TemplateConfig = Config<16, 4, 2, 2, 8>;
 
 // c + A (16x16) B (16x16): lane (p, g) holds A[p][4g..4g+3] and B[4g..4g+3][p], D as for the k = 32 form.
 // On gfx950 it is the k = 32 instruction with the lane's last four k slots zero, so that an accumulator chain never
@@ -186,7 +190,7 @@ struct TileLoad {
 struct NoTail {};
 template <class C>
 struct QueryBlock {
-  half8v q[C::D / 32];   // Q as it is in qkvg (plus the query bias, see gridK), d = 32kd + 8g ..+ 7
+  half8v q[C::D >= 32 ? C::D / 32 : 1];   // Q as it is in qkvg (plus the query bias, see gridK), d = 32kd + 8g ..+ 7
   // the last 16 d of a head width that is not a multiple of 32, d = D - 16 + 4g ..+ 3: a k = 16 product
   [[no_unique_address]] std::conditional_t<C::D % 32 != 0, half4v, NoTail> qTail;
   float m = 0.f;         // the shift of the scores: at least their running maximum less RESCALE_AT, in all four lanes
@@ -439,6 +443,16 @@ inline bool tokenReady() {
   }();
   return on;
 }
+// whether templateRun takes this process's template stack attention: an MI350-series GPU (gfx950), unless
+// --no-mfma-tmpl-attn keeps flashGridHalf
+inline bool templateReady() {
+  static const bool on = [] {
+    if (proc().noMfmaTmplAttn) return false;
+    int d; hipDeviceProp_t p; CK(cudaGetDevice(&d)); CK(hipGetDeviceProperties(&p, d));
+    return !strncmp(p.gcnArchName, "gfx950", 6);
+  }();
+  return on;
+}
 // The launches of rows grid rows of C's kernel: launch(first row, rows) for each, a launch's work-items below 2^32
 template <class C, class Launch>
 void launchRows(const char* what, int n, int heads, int stride, size_t rows, Launch launch) {
@@ -485,6 +499,20 @@ inline void tokenRun(const half* qkvg, const half* bias, int stride, const float
 #endif
   });
 }
+// The template stack's triangle attention: flashGridHalf's unmasked dense call at head width 16 (qkvg's own strides,
+// no query bias), bias stride a multiple of 8. A template, so that only a program that calls it (cf-af3) holds the
+// kernel.
+template <class C = TemplateConfig>
+void templateRun(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale) {
+  const size_t rowStride = 4 * (size_t)heads * C::D;
+  launchRows<C>("templateRun", n, heads, stride, rows, [&](size_t at, size_t r, unsigned blocks) {
+#if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAA     // (no other target's device code holds the kernel)
+    gridK<C><<<blocks, C::THREADS, 0, STREAM>>>(
+      reinterpret_cast<const _Float16*>(qkvg + at * n * rowStride), reinterpret_cast<const _Float16*>(bias), stride,
+      reinterpret_cast<_Float16*>(out + at * n * heads * C::D), n, heads, (int)r, scale * LOG2E);
+#endif
+  });
+}
 }  // namespace mfmaa
 #else
 namespace mfmaa {     // (NVIDIA GPUs: never taken)
@@ -492,5 +520,7 @@ inline bool ready() { return false; }
 template <class... A> inline void gridRun(A&&...) {}
 inline bool tokenReady() { return false; }
 template <class... A> inline void tokenRun(A&&...) {}
+inline bool templateReady() { return false; }
+template <class... A> inline void templateRun(A&&...) {}
 }  // namespace mfmaa
 #endif
