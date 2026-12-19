@@ -241,15 +241,16 @@ __device__ __forceinline__ void tileScores(const Tile<C>& t, const QueryBlock<C>
 #pragma unroll
     for (int b = 0; b < 2; ++b) {
       const int row = 32 * c + 16 * b + p;   // K of the key 32c + 8 (p >> 2) + 4b + (p & 3)
-      float4v acc = {-qb.m, -qb.m, -qb.m, -qb.m}, dot = {};
-      acc = mfma16x16x32(select[b], bc, acc);
+      // the shift in the product's units, then the bias (the lane's own eight keys) added in f32 by the scaling FMA
+      const float mq = -qb.m / qkScale;
+      float4v dot = {mq, mq, mq, mq};
 #pragma unroll
       for (int kd = 0; kd < C::D / 32; ++kd) dot = mfma16x16x32(load8(&t.k[row][32 * kd + 8 * g]), qb.q[kd], dot);
       if constexpr (C::D % 32 != 0) dot = mfma16x16x16(load4(&t.k[row][C::D - 16 + 4 * g]), qb.qTail, dot);
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const int j = 4 * b + i;
-        s[c][j] = TAIL && 32 * c + 8 * g + j >= keysLeft ? -INFINITY : fmaf(dot[i], qkScale, acc[i]);
+        s[c][j] = TAIL && 32 * c + 8 * g + j >= keysLeft ? -INFINITY : fmaf(dot[i], qkScale, (float)bc[j]);
       }
     }
   }
