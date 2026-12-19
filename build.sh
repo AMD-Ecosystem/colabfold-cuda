@@ -210,8 +210,9 @@ for port in "${ports[@]}"; do
     hfast=(); [ -z "$fast" ] || hfast=(-fgpu-flush-denormals-to-zero)
     ( cd "$here/$port" && $prio "$hipcc_bin" -x hip -O3 -std=c++17 $archflags -fgpu-default-stream=per-thread ${hfast[@]+"${hfast[@]}"} \
         -I"$here/hip/shim" -include "$here/hip/cuda_to_hip.h" ${defines[@]+"${defines[@]}"} -c src/$port.cu -o "$out.o" >> "$log" 2>&1 \
-      && for x in ${others[@]+"${others[@]}"}; do $prio "$hipcc_bin" -x hip -O3 -std=c++17 $archflags -fgpu-default-stream=per-thread \
-           ${hfast[@]+"${hfast[@]}"} -I"$here/hip/shim" -include "$here/hip/cuda_to_hip.h" ${defines[@]+"${defines[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 || exit 1; done \
+      && for x in ${others[@]+"${others[@]}"}; do inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax"); \
+           $prio "$hipcc_bin" -x hip -O3 -std=c++17 $archflags -fgpu-default-stream=per-thread \
+           ${hfast[@]+"${hfast[@]}"} -I"$here/hip/shim" -include "$here/hip/cuda_to_hip.h" ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 || exit 1; done \
       && until [ ${#link[@]} = 0 ] || [ "$(cat "$linkstamp" 2>/dev/null)" = "$linkwant" ]; do
            [ "$(cat "$linkstamp" 2>/dev/null)" != failed ] || { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
            sleep 1; done \
