@@ -321,8 +321,46 @@ __global__ void addIntoBf16K(const float4* __restrict__ x, uint2* __restrict__ p
   *h1 = __floats2bfloat162_rn(b.x + v.z, b.y + v.w);
   pair[i] = u;
 }
+// Development hook for dev/spike/transition256: CF_DUMP_TRANSUP=DIR logs every call to stderr and writes the inputs of
+// calls CF_DUMP_TRANSUP_AT and the one after it (counted from 0, default 0) - the first CF_DUMP_TRANSUP_ROWS rows of the
+// pair (default 2^17), the LayerNorm and W1 - to DIR/call<k>/ in the harness's dump format, and exits after the second.
+inline void dumpTransitionUpInputs(const float* pair, size_t P, int C, int I, const std::string& Tn) {
+  static const char* dir = getenv("CF_DUMP_TRANSUP");
+  if (!dir) return;
+  static int call = 0;
+  static const int at = getenv("CF_DUMP_TRANSUP_AT") ? atoi(getenv("CF_DUMP_TRANSUP_AT")) : 0;
+  static const size_t want = getenv("CF_DUMP_TRANSUP_ROWS") ? atol(getenv("CF_DUMP_TRANSUP_ROWS")) : (size_t)1 << 17;
+  const int k = call++;
+  fprintf(stderr, "transition256 call %d: %s rows %zu C %d I %d pair %s\n", k, Tn.c_str(), P, C, I, PAIR16 ? "bf16" : "f32");
+  if (k < at || k > at + 1) return;
+  const size_t r = std::min(P, want), xBytes = r * C * (PAIR16 ? 2 : 4);
+  std::vector<char> hx(xBytes);
+  std::vector<float> sc(C), of(C);
+  std::vector<half> w1((size_t)C * 2 * I);
+  CK(cudaStreamSynchronize(STREAM));
+  CK(cudaMemcpy(hx.data(), pair, xBytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(sc.data(), F(Tn + "inputLayerNormScale"), C * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(of.data(), F(Tn + "inputLayerNormOffset"), C * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(w1.data(), Fh(Tn + "transition1"), w1.size() * 2, cudaMemcpyDeviceToHost));
+  const std::string out = std::string(dir) + "/call" + std::to_string(k);
+  if (mkdir(out.c_str(), 0755) != 0 && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", out.c_str()); lfExit(1); }
+  auto put = [&](const std::string& name, const void* p, size_t bytes) {
+    FILE* f = fopen((out + "/" + name).c_str(), "wb");
+    if (!f || fwrite(p, 1, bytes, f) != bytes || fclose(f) != 0) { fprintf(stderr, "cannot write %s/%s\n", out.c_str(), name.c_str()); lfExit(1); }
+  };
+  put(PAIR16 ? "x.bf16" : "x.f32", hx.data(), xBytes);
+  put("ln_scale.f32", sc.data(), C * 4);
+  put("ln_offset.f32", of.data(), C * 4);
+  put("w1.f16", w1.data(), w1.size() * 2);
+  const std::string meta = std::to_string(r) + " " + std::to_string(C) + " " + std::to_string(I) + " " + (PAIR16 ? "bf16" : "f32") +
+                           " " + std::to_string(P) + "\n";
+  put("meta.txt", meta.data(), meta.size());
+  fprintf(stderr, "dumped transition256 call %d (%zu of %zu rows) to %s\n", k, r, P, out.c_str());
+  if (k == at + 1) { fflush(stdout); fflush(stderr); _exit(0); }
+}
 inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
+  dumpTransitionUpInputs(pair, P, C, I, Tn);
   // an H100/H200 from 256 x 256 rows: the whole transition in one kernel, its hidden rows never written (pair90.cuh)
   if (C == tri90::CZ && tri90::useTrans(P, I)) { tri90::transition(pair, P, Tn); return; }
   // whole waves of transitionUpK within ~64 MB of widened rows (see transitionUpWaveRows) - or 1 GB where the card
