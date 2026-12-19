@@ -110,36 +110,35 @@ __global__ void packWeightsK(const _Float16* __restrict__ w1, const _Float16* __
 }
 #endif
 
-// Eight consecutive channels of a row as stored (bf16 or f32)
+// Eight consecutive channels of a row as stored (bf16 or f32), 16- or 32-byte aligned; the representation copies are
+// constant-size memcpys, which compile to single vector loads and stores
 template <class PT>
 struct Slice8;
 template <>
 struct Slice8<__hip_bfloat16> {
-  uint4 bits = {};
-  __device__ void load(const void* p) { bits = *reinterpret_cast<const uint4*>(p); }
+  uint32_t words[4] = {};   // two bf16 each, the lower channel in the low half
+  __device__ void load(const void* p) { __builtin_memcpy(words, __builtin_assume_aligned(p, 16), sizeof(words)); }
   __device__ float at(int i) const {
-    const uint32_t w = (&bits.x)[i >> 1];
+    const uint32_t w = words[i >> 1];
     return __uint_as_float(i & 1 ? w & 0xffff0000u : w << 16);
   }
   __device__ static void store(void* p, const float (&v)[8]) {
-    uint4 o;
+    uint32_t out[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const __hip_bfloat162 h = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
-      (&o.x)[i] = *reinterpret_cast<const uint32_t*>(&h);
+      static_assert(sizeof(h) == sizeof(out[i]), "a bf16 pair is one word");
+      __builtin_memcpy(&out[i], &h, sizeof(out[i]));
     }
-    *reinterpret_cast<uint4*>(p) = o;
+    __builtin_memcpy(__builtin_assume_aligned(p, 16), out, sizeof(out));
   }
 };
 template <>
 struct Slice8<float> {
-  float4 lo = {}, hi = {};
-  __device__ void load(const void* p) { lo = reinterpret_cast<const float4*>(p)[0]; hi = reinterpret_cast<const float4*>(p)[1]; }
-  __device__ float at(int i) const { return i < 4 ? (&lo.x)[i] : (&hi.x)[i - 4]; }
-  __device__ static void store(void* p, const float (&v)[8]) {
-    reinterpret_cast<float4*>(p)[0] = make_float4(v[0], v[1], v[2], v[3]);
-    reinterpret_cast<float4*>(p)[1] = make_float4(v[4], v[5], v[6], v[7]);
-  }
+  float values[8] = {};
+  __device__ void load(const void* p) { __builtin_memcpy(values, __builtin_assume_aligned(p, 16), sizeof(values)); }
+  __device__ float at(int i) const { return values[i]; }
+  __device__ static void store(void* p, const float (&v)[8]) { __builtin_memcpy(__builtin_assume_aligned(p, 16), v, sizeof(v)); }
 };
 
 // A lane's 32 values summed as a binary tree, as the lanes' sums are combined below: a row of equal values then has an
@@ -270,7 +269,7 @@ struct StageLoad {
 template <class Cfg, class PT>
 __global__ void __launch_bounds__(Cfg::THREADS) transitionK(PT* __restrict__ x, size_t rows,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const _Float16* __restrict__ packed, int I) {
-  __shared__ _Float16 stages[2][Cfg::STAGE_HALVES];
+  __shared__ alignas(16) _Float16 stages[2][Cfg::STAGE_HALVES];   // (read and written 16 bytes at a time)
   const int wave = threadIdx.x / WAVE, p = threadIdx.x & 15;
   const size_t row0 = (size_t)blockIdx.x * Cfg::ROWS + (size_t)wave * Cfg::ROW_BLOCKS * 16 + p;
   const int chunks = I / NC;
@@ -330,7 +329,8 @@ inline bool transitionRun(float* x, size_t rows, int Cin, int I, const float* ln
   if (Cin != C || I <= 0 || I % NC) return false;
   if (rows == 0) return true;
   const size_t blocks = (rows + Cfg::ROWS - 1) / Cfg::ROWS;
-  if (blocks > UINT_MAX) { fprintf(stderr, "mfmat::transitionRun: %zu rows is too many for one launch\n", rows); lfExit(1); }
+  // (a launch's work-items stay below 2^32: 2^31 rows, 512 GiB of bf16 pair, more than any one GPU holds)
+  if (blocks * Cfg::THREADS > UINT_MAX) { fprintf(stderr, "mfmat::transitionRun: %zu rows is too many for one launch\n", rows); lfExit(1); }
   const _Float16* packed = packedWeights(W1, W2, I);
 #if LF_MFMAT_BUILT
   if (pairBf16)
