@@ -162,7 +162,8 @@ struct QueryBlock {
 };
 
 // bias[c] = bias[query][key0 + 32c + 8g ..+ 7], biasTile pointing at key0. With GUARD a slice starting at or past
-// keysLeft is not loaded (the scores mask it); one starting before lies within the row's biasStride, a multiple of 8.
+// keysLeft is not loaded; one starting before lies within the row's biasStride, a multiple of 8, and its columns past
+// keysLeft are padding (tileScores zeroes them).
 template <class C, bool GUARD>
 __device__ __forceinline__ void loadBias(const _Float16* biasTile, int keysLeft, half8v (&bias)[C::CHUNKS]) {
   const int g = (threadIdx.x >> 4) & 3;
@@ -195,11 +196,20 @@ __device__ __forceinline__ void tileScores(const Tile<C>& t, const QueryBlock<C>
   const int p = threadIdx.x & 15, g = (threadIdx.x >> 4) & 3;
 #pragma unroll
   for (int c = 0; c < C::CHUNKS; ++c) {
+    // the selector multiplies every key's bias of the chunk (by 0 for the others), so a NaN or infinity in the padding
+    // columns would reach the real keys: in the last tile, the keys past keysLeft are zeroed first
+    half8v bc = bias[c];
+    if constexpr (TAIL) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        if (32 * c + 8 * g + j >= keysLeft) bc[j] = 0;
+      }
+    }
 #pragma unroll
     for (int b = 0; b < 2; ++b) {
       const int row = 32 * c + 16 * b + p;   // K of the key 32c + 8 (p >> 2) + 4b + (p & 3)
       float4v acc = {-qb.m, -qb.m, -qb.m, -qb.m}, dot = {};
-      acc = mfma16x16x32(select[b], bias[c], acc);
+      acc = mfma16x16x32(select[b], bc, acc);
 #pragma unroll
       for (int kd = 0; kd < C::D / 32; ++kd) dot = mfma16x16x32(load8(&t.k[row][32 * kd + 8 * g]), qb.q[kd], dot);
 #pragma unroll
