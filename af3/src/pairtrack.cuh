@@ -1283,11 +1283,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs * C);
       // (a small pair: the kernels in warp sets, fused256.cuh's triInSets)
       if (!triInSets(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                     triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), ab, bb, t2, n, np, cs, nullptr))
+                     triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), ab, bb, t2, n, np, cs, nullptr)
+          && !(mfmatri::ready() && mfmatri::triInRun(pair, PAIR16, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                                     Wh(pg), Wh(pre + ".gatingLinear"), ab, bb, t2, n, np, cs)))
         triIn128(pair, mask, pre, pg, ab, bb, t2, n, np, cs);
       triContractBf16(outgoing, np, cs, C, alpha, ab, bb, pb);
       if (!triOutSets(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"), nullptr, t2,
-                      into(pair), n, np, cs))
+                      into(pair), n, np, cs)
+          && !(mfmatri::ready() && mfmatri::triOutRun(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                      Wh(pre + ".outputProjection"), t2, into(pair), PAIR16, n, np, cs)))
         triOut128(pb, pre, t2, into(pair), n, np, cs);
       return;
     }
@@ -1893,6 +1897,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if (whole &&     // (a small pair, every row in this chunk: the projection in warp sets)
             gridInSets(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), gateBias ? gateBias - 3 * C : nullptr,
                        qkvgOut, n, pairs, tr, Wh(wb), bias, heads, stride, kv8, C, 4 * Wd, tr && swapBias)) {}
+        else if (!lean && !kv8 && mfmatri::ready() && r0 == (size_t)glo &&
+                 mfmatri::gridInRun(pair, PAIR16, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg),
+                                    gateBias ? gateBias - 3 * C : nullptr, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads,
+                                    stride, tr && swapBias, r0 * n, r0 * n + prs)) {}
+        else if (!lean && !kv8 && mfmatri::ready() && r0 != (size_t)glo &&
+                 mfmatri::gridInRun(pair, PAIR16, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg),
+                                    gateBias ? gateBias - 3 * C : nullptr, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0,
+                                    0, false, 0, SIZE_MAX)) {}
         else if (!lean && r0 == (size_t)glo)     // (every pair's LN and bias, this chunk's q, k, v and gate)
           gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
                     false, nullptr, r0 * n, r0 * n + prs);

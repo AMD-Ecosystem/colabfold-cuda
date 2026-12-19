@@ -28,6 +28,11 @@
 // CHUNKS x 32 keys staged through LDS, double-buffered with one barrier a tile, the next tile's loads in flight during
 // the current tile's math. Scores and softmax statistics are f32, P is f16. Every score must be finite (no mask, a
 // finite bias): the bias selector multiplies the other keys' bias by 0.
+//
+// The same kernel runs the diffusion transformer's token attention (tokenRun): head width 48, the query bias added to
+// Q before its rounding to f16, the samples as grid rows sharing one bias. A 48-wide head is a k = 32 product over
+// d 0..31 and a k = 16 one over d 32..47 (lane (p, g) holding d 32 + 4g ..+ 3), into the same accumulator. On gfx942
+// and gfx90a, which have no k = 32 instruction, each k = 32 product is two k = 16 ones.
 #pragma once
 #if defined(__HIP__)
 #include <climits>
@@ -58,23 +63,50 @@ struct Config {
   static constexpr int CHUNKS = CHUNKS_;             // 32-key chunks a tile
   static constexpr int QTILE_GROUP = QTILE_GROUP_;   // see workgroupTask
   static constexpr int QUERIES = WAVES * QBLOCKS * 16, KEYS = CHUNKS * 32, THREADS = WAVES * WAVE;
-  static_assert(D % 32 == 0, "the head dim must be a multiple of the MFMA's k");
+  static_assert(D % 16 == 0, "the head dim must be a multiple of the MFMA's k (32, or 16 for the last slice)");
   static_assert((CHUNKS & (CHUNKS - 1)) == 0, "the V^T swizzle needs a power-of-two tile");
 };
 // Measured on an MI355X against the alternatives: 8 x 1 queries (more wavefronts, less reuse of each K and V read),
 // 64-key tiles at 2 x 2 (the registers cost occupancy), query-tile groups of 4 and 16 (no difference).
 using GridConfig = Config<32, 4, 2, 2, 8>;
+// The token attention (head width 48). Measured on an MI355X at 1,208 / 4,967 tokens and 5 rows, in % of this one's
+// time: 4 x 2 queries 103 / 105, 4 x 1 95 / 123, 8 x 1 105 / 108, 32-key tiles 119 / 113, 128-key tiles 143 / 116,
+// query-tile groups of 8 or 32 99-100 / 106-109. MFMAA_TOKEN_CONFIG overrides it for such measurements.
+#ifndef MFMAA_TOKEN_CONFIG
+#define MFMAA_TOKEN_CONFIG 48, 8, 2, 2, 1
+#endif
+using TokenConfig = Config<MFMAA_TOKEN_CONFIG>;
 
-// c + A (16x32) B (32x16), operands in the layout above
+// c + A (16x16) B (16x16): lane (p, g) holds A[p][4g..4g+3] and B[4g..4g+3][p], D as for the k = 32 form.
+// On gfx950 it is the k = 32 instruction with the lane's last four k slots zero: there a v_mfma_f32_16x16x16_f16
+// accumulating directly onto a v_mfma_f32_16x16x32_f16's result, or the other way round, gave wrong sums on an
+// MI355X when nothing separated the two (16 wait states between them gave the right ones), although the CDNA4 ISA
+// guide gives both 4 passes, which needs no wait states for that dependency.
+__device__ __forceinline__ float4v mfma16x16x16(half4v a, half4v b, float4v c) {
+#if LF_MFMAA
+  const half4v z = {};
+  return __builtin_amdgcn_mfma_f32_16x16x32_f16(__builtin_shufflevector(a, z, 0, 1, 2, 3, 4, 5, 6, 7),
+                                                __builtin_shufflevector(b, z, 0, 1, 2, 3, 4, 5, 6, 7), c, 0, 0, 0);
+#elif LF_MFMA
+  return __builtin_amdgcn_mfma_f32_16x16x16f16(a, b, c, 0, 0, 0);
+#else
+  return c;
+#endif
+}
+// c + A (16x32) B (32x16), operands in the layout above. CDNA2 and CDNA3 (gfx90a, gfx942) have no k = 32 form: two
+// k = 16 products over the lane's first and last four k slots give the same sum, since only A and B have to agree on
+// the order of k.
 __device__ __forceinline__ float4v mfma16x16x32(half8v a, half8v b, float4v c) {
 #if LF_MFMAA
   return __builtin_amdgcn_mfma_f32_16x16x32_f16(a, b, c, 0, 0, 0);
 #else
-  return c;   // (not instantiated for any other target: gridRun launches it on gfx950 only)
+  return mfma16x16x16(__builtin_shufflevector(a, a, 4, 5, 6, 7), __builtin_shufflevector(b, b, 4, 5, 6, 7),
+                      mfma16x16x16(__builtin_shufflevector(a, a, 0, 1, 2, 3), __builtin_shufflevector(b, b, 0, 1, 2, 3), c));
 #endif
 }
 
 __device__ __forceinline__ half8v load8(const _Float16* p) { return *reinterpret_cast<const half8v*>(p); }
+__device__ __forceinline__ half4v load4(const _Float16* p) { return *reinterpret_cast<const half4v*>(p); }
 __device__ __forceinline__ float maxAcrossGroups(float x) {
   x = fmaxf(x, __shfl_xor(x, 16));
   return fmaxf(x, __shfl_xor(x, 32));
@@ -119,13 +151,12 @@ __device__ __forceinline__ int vtColumn(int d, int key) { return key ^ ((d / 8 *
 template <class C>
 struct TileLoad {
   static constexpr int SLICES = C::KEYS * C::D / 8, PER_THREAD = (SLICES + C::THREADS - 1) / C::THREADS;
-  static_assert(SLICES % C::THREADS == 0 || SLICES < C::THREADS, "a tile's K or V must split evenly");
   half8v k[PER_THREAD], v[PER_THREAD];
 
   __device__ static int slice(int s) { return threadIdx.x + s * C::THREADS; }
   __device__ static int key(int s) { return slice(s) / (C::D / 8); }
   __device__ static int d(int s) { return slice(s) % (C::D / 8) * 8; }
-  __device__ static bool mine(int s) { return SLICES >= C::THREADS || slice(s) < SLICES; }
+  __device__ static bool mine(int s) { return SLICES % C::THREADS == 0 || slice(s) < SLICES; }
 
   // kTile, vTile: the tile's first key. With GUARD, keys past n read as zeros: their scores are masked, but V must be
   // finite for P = 0 to contribute nothing.
@@ -153,9 +184,12 @@ struct TileLoad {
 };
 
 // One 16-query block of a wavefront: its Q operand, online softmax state and O^T accumulator
+struct NoTail {};
 template <class C>
 struct QueryBlock {
-  half8v q[C::D / 32];   // Q as it is in qkvg
+  half8v q[C::D / 32];   // Q as it is in qkvg (plus the query bias, see gridK), d = 32kd + 8g ..+ 7
+  // the last 16 d of a head width that is not a multiple of 32, d = D - 16 + 4g ..+ 3: a k = 16 product
+  [[no_unique_address]] std::conditional_t<C::D % 32 != 0, half4v, NoTail> qTail;
   float m = 0.f;         // the shift of the scores: at least their running maximum less RESCALE_AT, in all four lanes
   float4v l = {};        // the sum of exp2(score - m), in every element
   float4v o[C::D / 16] = {};
@@ -212,6 +246,7 @@ __device__ __forceinline__ void tileScores(const Tile<C>& t, const QueryBlock<C>
       acc = mfma16x16x32(select[b], bc, acc);
 #pragma unroll
       for (int kd = 0; kd < C::D / 32; ++kd) dot = mfma16x16x32(load8(&t.k[row][32 * kd + 8 * g]), qb.q[kd], dot);
+      if constexpr (C::D % 32 != 0) dot = mfma16x16x16(load4(&t.k[row][C::D - 16 + 4 * g]), qb.qTail, dot);
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const int j = 4 * b + i;
@@ -306,10 +341,22 @@ struct Kernel {
   }
 };
 
-template <class C>
+// Q of a query's d slice [d0, d0 + N) for the B operand, with qBias[d0 ..] (f32) added before the rounding to f16
+template <bool QBIAS, int N>
+__device__ __forceinline__ _Float16 __attribute__((ext_vector_type(N))) loadQ(const _Float16* q, const float* qBias, int d0) {
+  _Float16 __attribute__((ext_vector_type(N))) x = *reinterpret_cast<const _Float16 __attribute__((ext_vector_type(N)))*>(q + d0);
+  if constexpr (QBIAS) {
+#pragma unroll
+    for (int i = 0; i < N; ++i) x[i] = (_Float16)((float)x[i] + qBias[d0 + i]);
+  }
+  return x;
+}
+
+// QBIAS: qBias[W] is added to q (the token attention's query bias)
+template <class C, bool QBIAS = false>
 __global__ void __launch_bounds__(C::THREADS) gridK(const _Float16* __restrict__ qkvg, const _Float16* __restrict__ bias,
                                                     int biasStride, _Float16* __restrict__ out, int n, int heads,
-                                                    int rows, float qkScale) {
+                                                    int rows, float qkScale, const float* __restrict__ qBias = nullptr) {
   constexpr int D = C::D;
   __shared__ Tile<C> tiles[2];
   const int W = heads * D, stride = 4 * W, qTiles = (n - 1) / C::QUERIES + 1;
@@ -326,8 +373,16 @@ __global__ void __launch_bounds__(C::THREADS) gridK(const _Float16* __restrict__
   for (int b = 0; b < C::QBLOCKS; ++b) {
     queries[b] = task.qTile * C::QUERIES + (wave * C::QBLOCKS + b) * 16 + p;
     const int qClamped = min(queries[b], n - 1);   // a query past n computes a copy of the last and is not stored
+    if constexpr (QBIAS || D % 32 != 0) {
+      const _Float16* q = rowBase + (size_t)qClamped * stride;
+      const float* qb = QBIAS ? qBias + task.h * D : nullptr;
 #pragma unroll
-    for (int kd = 0; kd < D / 32; ++kd) k.qbs[b].q[kd] = load8(rowBase + (size_t)qClamped * stride + 32 * kd + 8 * g);
+      for (int kd = 0; kd < D / 32; ++kd) k.qbs[b].q[kd] = loadQ<QBIAS, 8>(q, qb, 32 * kd + 8 * g);
+      if constexpr (D % 32 != 0) k.qbs[b].qTail = loadQ<QBIAS, 4>(q, qb, D - 16 + 4 * g);
+    } else {
+#pragma unroll
+      for (int kd = 0; kd < D / 32; ++kd) k.qbs[b].q[kd] = load8(rowBase + (size_t)qClamped * stride + 32 * kd + 8 * g);
+    }
     k.biasRows[b] = bias + ((size_t)task.h * n + qClamped) * biasStride;
   }
 
@@ -375,33 +430,57 @@ inline bool ready() {
   }();
   return on;
 }
-// flashGrid2R's unmasked dense call (qkvg's own strides, no query bias), for head width 32 and stride a multiple of 8
-inline void gridRun(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale) {
-  using C = GridConfig;
+// The launches of rows grid rows of C's kernel: launch(first row, rows) for each, a launch's work-items below 2^32
+template <class C, class Launch>
+void launchRows(const char* what, int n, int heads, int stride, size_t rows, Launch launch) {
   if (n <= 0 || rows == 0) return;
   const size_t qTiles = (size_t)(n - 1) / C::QUERIES + 1, rowStride = 4 * (size_t)heads * C::D;
   // the kernel's 32-bit offsets within a K or V tile
   if (heads <= 0 || stride % 8 || rowStride * C::KEYS > INT_MAX) {
-    fprintf(stderr, "mfmaa::gridRun: %d heads, bias stride %d not supported\n", heads, stride); lfExit(1);
+    fprintf(stderr, "mfmaa::%s: %d heads, bias stride %d not supported\n", what, heads, stride); lfExit(1);
   }
-  // rows a launch: a launch's work-items stay below 2^32
   const size_t per = std::max<size_t>(1, (((size_t)1 << 32) - 1) / ((size_t)C::THREADS * heads * qTiles));
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
     if (r * heads * qTiles * C::THREADS >= (size_t)1 << 32) {
-      fprintf(stderr, "mfmaa::gridRun: %d tokens x %d heads is too large for one launch\n", n, heads); lfExit(1);
+      fprintf(stderr, "mfmaa::%s: %d tokens x %d heads is too large for one launch\n", what, n, heads); lfExit(1);
     }
+    launch(at, r, (unsigned)(r * heads * qTiles));
+  }
+}
+// flashGrid2R's unmasked dense call (qkvg's own strides, no query bias), for head width 32 and stride a multiple of 8
+inline void gridRun(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale) {
+  using C = GridConfig;
+  const size_t rowStride = 4 * (size_t)heads * C::D;
+  launchRows<C>("gridRun", n, heads, stride, rows, [&](size_t at, size_t r, unsigned blocks) {
 #if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAA     // (no other target's device code holds the kernel)
-    gridK<C><<<(unsigned)(r * heads * qTiles), C::THREADS, 0, STREAM>>>(
+    gridK<C><<<blocks, C::THREADS, 0, STREAM>>>(
       reinterpret_cast<const _Float16*>(qkvg + at * n * rowStride), reinterpret_cast<const _Float16*>(bias), stride,
       reinterpret_cast<_Float16*>(out + at * n * heads * C::D), n, heads, (int)r, scale * LOG2E);
 #endif
-  }
+  });
+}
+// The diffusion transformer's token attention (flashGridHalf's unmasked dense call: every query, rows from 0), head
+// width 48: q + qBias (qBias [heads * 48] f32, or null) against every key, bias stride a multiple of 8
+inline void tokenRun(const half* qkvg, const half* bias, int stride, const float* qBias, half* out, int n, int heads,
+                     size_t rows, float scale) {
+  using C = TokenConfig;
+  const size_t rowStride = 4 * (size_t)heads * C::D;
+  launchRows<C>("tokenRun", n, heads, stride, rows, [&](size_t at, size_t r, unsigned blocks) {
+    const auto* q = reinterpret_cast<const _Float16*>(qkvg + at * n * rowStride);
+    const auto* b = reinterpret_cast<const _Float16*>(bias);
+    auto* o = reinterpret_cast<_Float16*>(out + at * n * heads * C::D);
+#if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMA
+    if (qBias) gridK<C, true><<<blocks, C::THREADS, 0, STREAM>>>(q, b, stride, o, n, heads, (int)r, scale * LOG2E, qBias);
+    else gridK<C><<<blocks, C::THREADS, 0, STREAM>>>(q, b, stride, o, n, heads, (int)r, scale * LOG2E);
+#endif
+  });
 }
 }  // namespace mfmaa
 #else
 namespace mfmaa {     // (NVIDIA GPUs: never taken)
 inline bool ready() { return false; }
 template <class... A> inline void gridRun(A&&...) {}
+template <class... A> inline void tokenRun(A&&...) {}
 }  // namespace mfmaa
 #endif

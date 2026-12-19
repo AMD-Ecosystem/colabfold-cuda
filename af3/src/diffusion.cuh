@@ -1386,7 +1386,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (tc.pn16 && tc.oneBlock) refreshBlockBias(b, n);
       else if (tc.pn16 && b % perSuper == 0 && b / perSuper >= tc.kept) refreshSuperBlockBias(b / perSuper, n);
       if (shardedQ) { FLASH_QLO = sh::DLO; FLASH_QHI = sh::DLO + sh::DROWS; FLASH_BIAS_ROWS = sh::DROWS; }
-      if (!shardedQ || sh::DROWS)
+      if (!shardedQ && MASK_ALL_ONES && tc.stride % 8 == 0 && D == 48 && mfmaa::ready())
+        mfmaa::tokenRun(qkvg, tc.biasHalf[b], tc.stride, kqNorm ? nullptr : W(B + ".qBias"), o, n, heads, NS,
+                        1.f / sqrtf((float)D));
+      else if (!shardedQ || sh::DROWS)
         flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
       FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;

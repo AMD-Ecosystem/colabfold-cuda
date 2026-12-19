@@ -15,6 +15,7 @@
 // that were tuned there (an RTX PRO 6000's 16-warp forms, an L4's, a B200's): taken only on compute capability 8.0.
 inline bool smallSetsCard() { return ccOf() == 80; }
 #include "flash.cuh"
+#include "trimul_mfma.cuh"
 #include <cuda_bf16.h>
 
 // LayerNorm of a block's R rows into shared memory as f16, a warp a row and several rows' loads in
