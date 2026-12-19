@@ -115,3 +115,16 @@ One MI355X, ROCm from TheRock 10.1.0, `bench` defaults, typical random inputs, b
 | 4967 | 20 | 0 | 1 | 77.26 | 77.07-77.36 |
 
 rocprofv3 on cf-af3 gives 1.508 ms and 3.83 ms per call at the same sizes, 4.52 and 76.7 ms a direction.
+
+### Against the integrated kernel
+
+`candidate_integrated.cu` adapts the harness to the kernel as integrated into cf-af3 (`af3/src/trimul_mfma.cuh` on the
+port branch: `gridInRun` takes the attention's mask, declining a masked call, and the gate's bias as its C floats).
+Build it in that tree with this directory copied in. `mask_decline.cu` checks the declining: with a token masked and
+NaN / Inf in its pairs' rows, the masked call returns false and writes nothing, and the same call without the mask runs
+and writes every output:
+
+```bash
+hipcc -x hip -O3 -std=c++17 --offload-arch=gfx950 -fgpu-default-stream=per-thread -fgpu-flush-denormals-to-zero \
+  -Ihip/shim -include hip/cuda_to_hip.h dev/spike/grid_in/mask_decline.cu -o mask_decline && ./mask_decline
+```
