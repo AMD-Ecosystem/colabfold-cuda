@@ -39,7 +39,8 @@ namespace mfmat {
 #endif
 // The device passes that hold the kernels: gfx950's. gfx942 and gfx90a (LF_MFMAT 1) are left out of the code objects
 // until the kernel has run on their hardware (it passes the checks on them in an emulator); ready() is gfx950's alone.
-#if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAT == 2
+// MFMAT_ALL_CDNA (a test build's -D, never a shipped one's) builds them for gfx942 and gfx90a too, for those checks.
+#if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAT == 2 || (defined(MFMAT_ALL_CDNA) && LF_MFMAT)
 #define LF_MFMAT_BUILT 1
 #else
 #define LF_MFMAT_BUILT 0
