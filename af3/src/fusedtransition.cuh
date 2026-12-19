@@ -10,6 +10,7 @@
 // the 16 x C output. The weights stream through shared memory, double-buffered.
 #pragma once
 #include "fusedtriangle.cuh"
+#include "transition_mfma.cuh"
 
 constexpr int FT_NC = 32;
 
@@ -687,6 +688,9 @@ inline bool fusedTransitionRaw(float* x, size_t rows, int C, int I, const float*
 }
 inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::string& pre) {
   if (C != 128 || I % FT_NC) return false;
+  // an MI350-series GPU: the matrix cores' own layouts (transition_mfma.cuh)
+  if (mfmat::ready() && mfmat::transitionRun(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                                             Wh(pre + ".transition1"), Wh(pre + ".transition2"), PAIR16)) return true;
   // a B200: the AF3 form on tcgen05 (pair_tc5.cuh)
   if (ptc::transTcRun(PAIR16, x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                       Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;

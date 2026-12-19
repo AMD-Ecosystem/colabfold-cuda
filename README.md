@@ -80,7 +80,8 @@ bash build.sh bioemu2 rfd4p msap    # the others, by name, when you want them
   elsewhere). On MI300 (gfx942), MI350 (gfx950) and RDNA4 (gfx12) GPUs the default takes the FP8 matrix products
   that run through hipBLASLt (`--no-fp8` turns them off); the hand-written FP8 kernels are not available there yet.
   On MI350 (gfx950) the triangle attention runs on a kernel written for the matrix cores' own layouts, in about a
-  tenth of the generic kernel's time on an MI355X; `--no-mfma-attn` keeps the generic kernel.
+  tenth of the generic kernel's time on an MI355X; `--no-mfma-attn` keeps the generic kernel. So does `cf-af3`'s pair
+  transition, in about a twenty-fifth of the time; `--no-mfma-transition` keeps the generic kernel.
   `--profile` reads rocprofiler-sdk (`librocprofiler-sdk.so.1`, in the same wheels) in place of CUPTI.
 - On Google Colab, `bash colab_setup.sh --accept-model-terms=alphafold3` builds `cf-af3`, `cf-af2` and `cf-ef2` and
   fetches their weights in one step. The flag accepts AlphaFold 3's terms (below): without it the build completes

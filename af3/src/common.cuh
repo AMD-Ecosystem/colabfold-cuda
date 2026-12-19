@@ -106,6 +106,8 @@ struct ProcessSettings {
   bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
 #if defined(__HIP__)
   bool noMfmaAttn = false;       // --no-mfma-attn: flashGrid2R for the grid attention on gfx950 too (flash_mfma.cuh)
+  bool noMfmaTransition = false; // --no-mfma-transition: fusedTransitionK for the pair transition on gfx950 too
+                                 // (transition_mfma.cuh)
 #endif
 };
 inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)
@@ -127,6 +129,7 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
     else if (!strcmp(argv[i], "--mem")) s.mem = true;
 #if defined(__HIP__)
     else if (!strcmp(argv[i], "--no-mfma-attn")) s.noMfmaAttn = true;
+    else if (!strcmp(argv[i], "--no-mfma-transition")) s.noMfmaTransition = true;
 #endif
     else argv[kept++] = argv[i];
   }
