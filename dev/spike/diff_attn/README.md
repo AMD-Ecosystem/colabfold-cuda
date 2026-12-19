@@ -62,7 +62,8 @@ CANDIDATE=dev/spike/diff_attn/candidate_a.cu bash dev/spike/diff_attn/build.sh
 ```
 
 Options: `--rows=R` (default 5), `--heads=H` (default 16), `--seed=S`, `--case=random|uniform|onekey`,
-`--warmup=3 --iters=10 --repeats=3`, `--no-time`.
+`--warmup=3 --iters=10 --repeats=3`, `--no-time`, `--no-qbias` (pass no query bias, as cf-af3 does for a model with a
+q/k LayerNorm; also applies to `--sweep`).
 
 Run it on one MI355X with nothing else on that GPU. The build takes about a minute; each `bench` run takes seconds.
 

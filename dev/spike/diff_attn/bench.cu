@@ -44,12 +44,12 @@ struct Options {
   long rows = 5;
   std::string impl = "baseline", inputs, scales = "typical", inputCase = "random";
   uint64_t seed = 1;
-  bool time = true, sweep = false, padtest = false;
+  bool time = true, sweep = false, padtest = false, noQBias = false;
 };
 static void usage() {
   fprintf(stderr,
           "bench --n=N [--rows=R] [--heads=H] [--impl=baseline|candidate] [--scales=typical|wide] [--inputs=DUMP_DIR]\n"
-          "      [--case=random|uniform|onekey] [--seed=S] [--warmup=W] [--iters=I] [--repeats=P] [--no-time]\n"
+          "      [--case=random|uniform|onekey] [--seed=S] [--warmup=W] [--iters=I] [--repeats=P] [--no-time] [--no-qbias]\n"
           "bench --sweep [--impl=...]     correctness only, over awkward sizes and every input case\n"
           "bench --padtest [--impl=...]   NaN, Inf and 65504 in the bias padding and the qkvg slack\n");
   exit(1);
@@ -76,6 +76,7 @@ static Options parse(int argc, char** argv) {
     else if (!strcmp(s, "--no-time")) o.time = false;
     else if (!strcmp(s, "--sweep")) o.sweep = true;
     else if (!strcmp(s, "--padtest")) o.padtest = true;
+    else if (!strcmp(s, "--no-qbias")) o.noQBias = true;
     else { fprintf(stderr, "unknown argument %s\n", s); usage(); }
   }
   if (!impls().count(o.impl)) { fprintf(stderr, "unknown --impl=%s\n", o.impl.c_str()); usage(); }
@@ -131,7 +132,8 @@ static Problem makeProblem(const Options& o) {
   }
   HK(hipMemcpy(p.qBias, qb.data(), W * 4, hipMemcpyHostToDevice));
   HK(hipDeviceSynchronize());
-  p.args = {p.qkvg, p.bias, stride, p.qBias, nullptr, n, heads, rows, 1.f / sqrtf((float)DIFF_HEAD_DIM), STREAM};
+  p.args = {p.qkvg, p.bias, stride, o.noQBias ? nullptr : p.qBias, nullptr, n, heads, rows, 1.f / sqrtf((float)DIFF_HEAD_DIM),
+            STREAM};
   return p;
 }
 static void freeProblem(Problem& p) {
@@ -233,7 +235,7 @@ static int sweep(Options o) {
   const long rowsList[] = {1, 2, 5};
   const char* cases[][2] = {{"random", "typical"}, {"random", "wide"}, {"uniform", "typical"}, {"onekey", "typical"}};
   int failed = 0, total = 0;
-  printf("SWEEP %s: n x rows x case, every row checked\n", o.impl.c_str());
+  printf("SWEEP %s: n x rows x case, every row checked%s\n", o.impl.c_str(), o.noQBias ? ", no query bias" : "");
   for (int n : ns)
     for (long rows : rowsList)
       for (auto& kase : cases) {
