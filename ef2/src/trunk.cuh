@@ -210,9 +210,83 @@ inline void pairTransition(float* pair, int L, int C, const std::string& Tn) { r
 #include "../../af3/src/tricontract.cuh"
 #include "fp8tri.cuh"
 #include "pair90.cuh"      // (Hopper: the triangle's input and output kernels and the pair transition on wgmma and TMA)
+// Development hook for dev/spike/trimul256: CF_DUMP_TRI256=DIR logs every triangle256As call to stderr and writes the
+// inputs of calls CF_DUMP_TRI256_AT and the one after it (counted from 0, default 0) to DIR/call<k>/ - restricted to
+// the top-left m x m pairs, m = min(L, CF_DUMP_TRI256_N) (default 1024): the input stage's (pair, mask, weights) and,
+// from tri256DumpOut, the output stage's (the contraction's product, t2, weights) - then exits after
+// the second call's output stage. Only the f16-plane, f32-product form (no FP8, no Hopper path) is dumped.
+struct Tri256Dump {
+  const char* dir = getenv("CF_DUMP_TRI256");
+  int at = getenv("CF_DUMP_TRI256_AT") ? atoi(getenv("CF_DUMP_TRI256_AT")) : 0;
+  int want = getenv("CF_DUMP_TRI256_N") ? atoi(getenv("CF_DUMP_TRI256_N")) : 1024;
+  int call = -1;
+  bool active() const { return dir && call >= at && call <= at + 1; }
+  std::string out() const { return std::string(dir) + "/call" + std::to_string(call); }
+  void put(const std::string& name, const void* p, size_t bytes) const {
+    FILE* f = fopen((out() + "/" + name).c_str(), "wb");
+    if (!f || fwrite(p, 1, bytes, f) != bytes || fclose(f) != 0) { fprintf(stderr, "cannot write %s/%s\n", out().c_str(), name.c_str()); exit(1); }
+  }
+  void putDev(const std::string& name, const void* d, size_t bytes) const {
+    std::vector<char> h(bytes);
+    CK(cudaMemcpy(h.data(), d, bytes, cudaMemcpyDeviceToHost));
+    put(name, h.data(), bytes);
+  }
+  // m rows of a [*][ld] plane of `width`-element rows (elem bytes each), columns < m, as m x m x width contiguous
+  void putSquare(const std::string& name, const void* d, int m, size_t ld, size_t width, size_t elem) const {
+    std::vector<char> h((size_t)m * m * width * elem);
+    for (int i = 0; i < m; ++i)
+      CK(cudaMemcpy(h.data() + (size_t)i * m * width * elem, (const char*)d + (size_t)i * ld * width * elem, (size_t)m * width * elem,
+                    cudaMemcpyDeviceToHost));
+    put(name, h.data(), h.size());
+  }
+};
+inline Tri256Dump& tri256Dump() { static Tri256Dump d; return d; }
+inline void tri256DumpIn(const float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
+  Tri256Dump& d = tri256Dump();
+  if (!d.dir) return;
+  ++d.call;
+  fprintf(stderr, "tri256 call %d: %s %s L %d C %d pair %s mask %s\n", d.call, Tn.c_str(), outgoing ? "outgoing" : "incoming", L, C,
+          PAIR16 ? "bf16" : "f32", mask ? "yes" : "no");
+  if (!d.active()) return;
+  const int m = std::min(L, d.want);
+  CK(cudaStreamSynchronize(STREAM));
+  if (mkdir(d.out().c_str(), 0755) != 0 && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", d.out().c_str()); exit(1); }
+  d.putSquare(PAIR16 ? "pair.bf16" : "pair.f32", pair, m, L, C, PAIR16 ? 2 : 4);
+  if (mask) d.putSquare("mask.f32", mask, m, L, 1, 4);
+  std::string pg = concatColumns("f/" + Tn + "projectionGate~", C, {{"f/" + Tn + "projection", 2 * C, false},
+                                                                   {"f/" + Tn + "gate", 2 * C, false}});
+  d.putDev("ln_scale.f32", F(Tn + "leftNormInputScale"), C * 4);
+  d.putDev("ln_offset.f32", F(Tn + "leftNormInputOffset"), C * 4);
+  d.putDev("wpg.f16", Wh(pg), (size_t)C * 4 * C * 2);
+  d.putDev("wg.f16", Fh(Tn + "gatingLinear"), (size_t)C * C * 2);
+  d.putDev("cn_scale.f32", F(Tn + "centerNormScale"), C * 4);
+  d.putDev("cn_offset.f32", F(Tn + "centerNormOffset"), C * 4);
+  d.putDev("wout.f16", Fh(Tn + "outputProjection"), (size_t)C * C * 2);
+  const std::string meta = std::to_string(m) + " " + std::to_string(C) + " " + (PAIR16 ? "bf16" : "f32") + " " + std::to_string(L) +
+                           " " + (outgoing ? "outgoing" : "incoming") + "\n";
+  d.put("meta.txt", meta.data(), meta.size());
+  fprintf(stderr, "dumped tri256 input stage call %d (%d of %d tokens) to %s\n", d.call, m, L, d.out().c_str());
+}
+template <class TP>
+inline void tri256DumpOut(const TP* prod, const half* t2, int L, int Lp, int C, size_t plane) {
+  const Tri256Dump& d = tri256Dump();
+  if (!d.active()) return;
+  const int m = std::min(L, d.want);
+  CK(cudaStreamSynchronize(STREAM));
+  std::vector<char> h((size_t)C * m * m * sizeof(TP));
+  for (int c = 0; c < C; ++c)    // channel-major [C][Lp x Lp] -> [C][m x m]
+    for (int i = 0; i < m; ++i)
+      CK(cudaMemcpy(h.data() + ((size_t)c * m * m + (size_t)i * m) * sizeof(TP), prod + (size_t)c * plane + (size_t)i * Lp,
+                    (size_t)m * sizeof(TP), cudaMemcpyDeviceToHost));
+  d.put(sizeof(TP) == 4 ? "prod.f32" : "prod.bf16", h.data(), h.size());
+  d.putSquare("t2.f16", t2, m, Lp, C, 2);
+  fprintf(stderr, "dumped tri256 output stage call %d to %s\n", d.call, d.out().c_str());
+  if (d.call == d.at + 1) { fflush(stdout); fflush(stderr); _exit(0); }
+}
 template <class TA, class TP>
 inline void triangle256As(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
                           cudaDataType ta, cudaDataType tp) {
+  if constexpr (std::is_same_v<TA, half>) tri256DumpIn(pair, mask, L, C, Tn, outgoing);
   int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
   // the Hopper path's planes padded to 16 tokens: cuBLAS's contraction is up to 5% faster on rows of a multiple of 32 bytes (a GH200 at
   // 1,410 MHz: 3,000 tokens 21.64 ms a call on 3,000-wide planes, 20.50 on 3,008; 2,500: 12.43 on 2,504, 12.19 on 2,512)
@@ -298,6 +372,7 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
       return;
     }
   }
+  if constexpr (std::is_same_v<TA, half>) tri256DumpOut(prod, t2, L, Lp, C, plane);
   triangleOut<4>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp);
 }
 inline bool bf16Mma() {          // bf16 MMA: Ampere on (a T4's contraction stays f16 into f32)
