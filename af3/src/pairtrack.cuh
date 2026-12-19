@@ -1832,6 +1832,46 @@ inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, 
 }
 // the pair's row `row` (of C channels) as a float* base in whichever storage PAIR16 says it has
 // Grid attention over the pair, rows (tr = false) or columns (tr = true), residual added.
+// Development hook for dev/spike/tmpl_attn: CF_DUMP_TMPL_ATTN=DIR logs every f16 grid attention call of head width 16
+// (the template stack's) to stderr and writes the inputs of the calls listed in CF_DUMP_TMPL_ATTN_AT (comma-separated,
+// counted from 0, default 0) to DIR/call<k>/ in the harness's dump format, and exits after the last of them.
+inline void dumpTmplAttnInputs(const half* qkvg, const half* bias, int stride, const float* mask, int n, int heads, int D,
+                               size_t r0, size_t rows, bool tr) {
+  static const char* dir = getenv("CF_DUMP_TMPL_ATTN");
+  if (!dir) return;
+  static int call = 0;
+  static const std::vector<int> at = [] {
+    std::vector<int> v;
+    for (const char* s = getenv("CF_DUMP_TMPL_ATTN_AT") ? getenv("CF_DUMP_TMPL_ATTN_AT") : "0"; *s; ++s) {
+      v.push_back(atoi(s));
+      while (s[1] && *s != ',') ++s;
+    }
+    return v;
+  }();
+  const int k = call++;
+  fprintf(stderr, "template attention call %d: n %d rows %zu (from %zu) heads %d D %d stride %d mask %s %s\n", k, n, rows, r0,
+          heads, D, stride, mask ? "yes" : "no", tr ? "columns" : "rows");
+  if (std::find(at.begin(), at.end(), k) == at.end()) return;
+  if (mask) { fprintf(stderr, "dumpTmplAttnInputs: a masked call is not dumped\n"); lfExit(1); }
+  const size_t W = (size_t)heads * D, qkvgCount = rows * n * 4 * W, biasCount = (size_t)heads * n * stride;
+  std::vector<half> hq(qkvgCount), hb(biasCount);
+  CK(cudaStreamSynchronize(STREAM));
+  CK(cudaMemcpy(hq.data(), qkvg, qkvgCount * 2, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(hb.data(), bias, biasCount * 2, cudaMemcpyDeviceToHost));
+  const std::string out = std::string(dir) + "/call" + std::to_string(k);
+  if (mkdir(out.c_str(), 0755) != 0 && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", out.c_str()); lfExit(1); }
+  auto put = [&](const std::string& name, const void* p, size_t bytes) {
+    FILE* f = fopen((out + "/" + name).c_str(), "wb");
+    if (!f || fwrite(p, 1, bytes, f) != bytes || fclose(f) != 0) { fprintf(stderr, "cannot write %s/%s\n", out.c_str(), name.c_str()); lfExit(1); }
+  };
+  put("qkvg.f16", hq.data(), qkvgCount * 2);
+  put("bias.f16", hb.data(), biasCount * 2);
+  const std::string meta = std::to_string(n) + " " + std::to_string(rows) + " " + std::to_string(heads) + " " + std::to_string(D) +
+                           " " + std::to_string(stride) + "\n";
+  put("meta.txt", meta.data(), meta.size());
+  fprintf(stderr, "dumped template attention call %d to %s\n", k, out.c_str());
+  if (k == *std::max_element(at.begin(), at.end())) { fflush(stdout); fflush(stderr); _exit(0); }
+}
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
                    const std::string& pre, bool tr, bool swapBias) {
@@ -2012,6 +2052,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
     }
     T* gathered = scratch<T>("grid.gathered", prs * Wd);
+    if constexpr (std::is_same_v<T, half>) {
+      if (D == 16) dumpTmplAttnInputs(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, n, heads, D, r0, rows, tr);
+    }
     flashGrid<T>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D,
                  r0, rows, tr, scale);       // (no mask when every token is real: the unmasked kernel)
     if (!tr && !outBias) {
