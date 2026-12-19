@@ -45,6 +45,10 @@ CANDIDATE=$PWD/dev/spike/tri_out/candidate_a.cu bash dev/spike/tri_out/build.sh
 Options: `--scales=typical|wide`, `--case=random|constant`, `--seed=S`, `--check-rows=K` (pairs against fp64; 0 is
 all, default 65536), `--warmup=3 --iters=10 --repeats=3`, `--no-time`.
 
+`--ref=ln16` rounds the reference's LayerNorm output to f16, as the kernels do, so that the comparison sees the
+projection's arithmetic (its accumulation and the output's rounding) rather than the LayerNorm's f16 rounding; each
+output then also reports how many of its elements are not the reference rounded once.
+
 ## Correctness
 
 Before anything is timed, `bench` runs the baseline once and the implementation twice, each on a fresh copy of the

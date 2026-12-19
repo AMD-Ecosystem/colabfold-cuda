@@ -47,7 +47,7 @@ struct Options {
   long checkRows = 1 << 16;
   std::string impl = "baseline", inputs, scales = "typical", pair;
   uint64_t seed = 1;
-  bool tr = false, swap = false, qb = true, time = true, sweep = false, noBaseline = false;
+  bool tr = false, swap = false, qb = true, time = true, sweep = false, noBaseline = false, refLn16 = false;
 };
 static void usage() {
   fprintf(stderr,
@@ -80,6 +80,11 @@ static Options parse(int argc, char** argv) {
     else if (const char* v = val("--warmup")) o.warmup = atoi(v);
     else if (const char* v = val("--iters")) o.iters = atoi(v);
     else if (const char* v = val("--repeats")) o.repeats = atoi(v);
+    else if (!strcmp(s, "--ref=ln16")) {   // (see REF_LN16 in ../trimul/reference.cuh)
+      setRefLn16K<<<1, 1>>>(true);
+      HK(hipDeviceSynchronize());
+      o.refLn16 = true;
+    }
     else if (!strcmp(s, "--no-time")) o.time = false;
     else if (!strcmp(s, "--no-baseline")) o.noBaseline = true;
     else if (!strcmp(s, "--sweep")) o.sweep = true;
@@ -232,7 +237,7 @@ static std::vector<size_t> checkedRows(const GridCall& g, long k) {
 }
 struct ErrStats {
   double relRms = 0, floorRelRms = 0, maxAbs = 0, refMaxAbs = 0;
-  unsigned long long nonFinite = 0, count = 0, big = 0;
+  unsigned long long nonFinite = 0, count = 0, big = 0, misround = 0;
 };
 struct RefSet {
   std::vector<size_t> rows;
@@ -273,6 +278,7 @@ static void compareTo(const RefSet& r, const Bufs& b, const GridCall& g, ErrStat
     e.relRms = h[k].sr > 0 ? std::sqrt(h[k].se / h[k].sr) : (h[k].se > 0 ? INFINITY : 0);
     e.floorRelRms = h[k].sr > 0 ? std::sqrt(h[k].sf / h[k].sr) : 0;
     e.maxAbs = h[k].maxAbs; e.refMaxAbs = h[k].refMaxAbs; e.nonFinite = h[k].nonFinite; e.count = h[k].count; e.big = h[k].big;
+    e.misround = h[k].misround;
   }
   HK(hipFree(d)); HK(hipFree(bar));
 }
@@ -335,6 +341,11 @@ static void printCheck(const Options& o, const Problem& p, const CheckResult& c,
            o.impl.c_str(), m.relRms, m.refMaxAbs > 0 ? m.maxAbs / m.refMaxAbs : 0.0, m.nonFinite, m.big, b.big, c.vsBaseRelRms[t],
            c.vsBase[t].bitsDiffer, c.vsBase[t].nonFinite, c.vsBase[t].touched, c.baseSelf[t].touched);
   }
+  for (int t = 0; t < (g.bias ? 2 : 1); ++t)
+    printf("  %-4s elements not the reference rounded once%s: baseline %llu, %s %llu of %llu; relRMS baseline %.6e, %s "
+           "%.6e (ratio %.6f)\n", TENSOR[t], o.refLn16 ? " (--ref=ln16)" : "", c.base[t].misround, o.impl.c_str(),
+           c.mine[t].misround, c.mine[t].count, c.base[t].relRms, o.impl.c_str(), c.mine[t].relRms,
+           c.base[t].relRms > 0 ? c.mine[t].relRms / c.base[t].relRms : 0.0);
   printf("  %s repeat run identical: %s\n", o.impl.c_str(), c.deterministic ? "yes" : "NO");
   printf("CHECK %s (%s): relRMS vs fp64 out %.3e <= %.3e", c.ok ? "PASS" : "FAIL", what, c.mine[0].relRms, c.bar[0]);
   if (g.bias) printf(", bias %.3e <= %.3e", c.mine[1].relRms, c.bar[1]);
