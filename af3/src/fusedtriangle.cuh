@@ -838,9 +838,81 @@ void triInRaw(const float* pair, const float* mask, const float* lnScale, const 
     default: triInLaunch<TA, TI_WARPS, BIAS>(pair, mask, lnScale, lnOffset, Wpg, Wg, bias, a, b, t2, n, np, cs);
   }
 }
+// Development hook for dev/spike/trimul: CF_DUMP_TRIMUL=DIR logs every triIn128 call to stderr and writes the inputs
+// of calls CF_DUMP_TRIMUL_AT and the one after it (counted from 0, default 0) to DIR/call<k>/, restricted to the
+// top-left m x m pairs, m = min(n, CF_DUMP_TRIMUL_N) (default 1024), in the harness's dump format; triOut128's
+// inputs of the same calls beside them; and exits after the second call's triOut128.
+struct TrimulDump {
+  const char* dir = getenv("CF_DUMP_TRIMUL");
+  int at = getenv("CF_DUMP_TRIMUL_AT") ? atoi(getenv("CF_DUMP_TRIMUL_AT")) : 0;
+  int want = getenv("CF_DUMP_TRIMUL_N") ? atoi(getenv("CF_DUMP_TRIMUL_N")) : 1024;
+  int call = -1;
+  bool active() const { return dir && call >= at && call <= at + 1; }
+  std::string out() const { return std::string(dir) + "/call" + std::to_string(call); }
+  void put(const std::string& name, const void* p, size_t bytes) const {
+    FILE* f = fopen((out() + "/" + name).c_str(), "wb");
+    if (!f || fwrite(p, 1, bytes, f) != bytes || fclose(f) != 0) { fprintf(stderr, "cannot write %s/%s\n", out().c_str(), name.c_str()); lfExit(1); }
+  }
+  // m rows of m * bytes, row i at d + i * pitch, into h
+  static void copyRows(char* h, const void* d, int m, size_t pitch, size_t bytes) {
+    for (int i = 0; i < m; ++i) CK(cudaMemcpy(h + i * bytes, (const char*)d + i * pitch, bytes, cudaMemcpyDeviceToHost));
+  }
+  // pairs (i, j < m) of a plane whose row i starts at pair i * ld, each width elements of elem bytes
+  void putSquare(const std::string& name, const void* d, int m, size_t ld, size_t width, size_t elem) const {
+    std::vector<char> h((size_t)m * m * width * elem);
+    copyRows(h.data(), d, m, ld * width * elem, (size_t)m * width * elem);
+    put(name, h.data(), h.size());
+  }
+  void putDev(const std::string& name, const void* d, size_t bytes) const {
+    std::vector<char> h(bytes);
+    CK(cudaMemcpy(h.data(), d, bytes, cudaMemcpyDeviceToHost));
+    put(name, h.data(), bytes);
+  }
+};
+inline TrimulDump& trimulDump() { static TrimulDump d; return d; }
+inline void dumpTriIn(const float* pair, const float* mask, const std::string& pre, const std::string& pg, int n, int np) {
+  TrimulDump& d = trimulDump();
+  if (!d.dir) return;
+  ++d.call;
+  fprintf(stderr, "trimul call %d: %s n %d np %d pair %s mask %s\n", d.call, pre.c_str(), n, np, PAIR16 ? "bf16" : "f32",
+          mask ? "yes" : "no");
+  if (!d.active()) return;
+  constexpr int C = 128;
+  const int m = std::min(n, d.want);
+  CK(cudaStreamSynchronize(STREAM));
+  if (mkdir(d.out().c_str(), 0755) != 0 && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", d.out().c_str()); lfExit(1); }
+  d.putSquare(PAIR16 ? "pair.bf16" : "pair.f32", pair, m, n, C, PAIR16 ? 2 : 4);
+  if (mask) d.putSquare("mask.f32", mask, m, n, 1, 4);
+  d.putDev("ln_scale.f32", W(pre + ".leftNormInputScale"), C * 4);
+  d.putDev("ln_offset.f32", W(pre + ".leftNormInputOffset"), C * 4);
+  d.putDev("wpg.f16", Wh(pg), (size_t)C * 4 * C * 2);
+  d.putDev("wg.f16", Wh(pre + ".gatingLinear"), (size_t)C * C * 2);
+  const std::string meta = std::to_string(m) + " " + std::to_string(C) + " " + (PAIR16 ? "bf16" : "f32") + " " + std::to_string(n) + "\n";
+  d.put("meta.txt", meta.data(), meta.size());
+  fprintf(stderr, "dumped triIn call %d (%d of %d tokens) to %s\n", d.call, m, n, d.out().c_str());
+}
+template <class TP>
+void dumpTriOut(const TP* prod, const std::string& pre, const half* t2, int n, int np, size_t cs) {
+  const TrimulDump& d = trimulDump();
+  if (!d.active()) return;
+  constexpr int C = 128;
+  const int m = std::min(n, d.want);
+  CK(cudaStreamSynchronize(STREAM));
+  std::vector<char> h((size_t)C * m * m * sizeof(TP));
+  for (int c = 0; c < C; ++c)    // channel-major [C][np x np] -> [C][m x m]
+    TrimulDump::copyRows(h.data() + (size_t)c * m * m * sizeof(TP), prod + (size_t)c * cs, m, (size_t)np * sizeof(TP), m * sizeof(TP));
+  d.put(std::is_same_v<TP, float> ? "prod.f32" : "prod.bf16", h.data(), h.size());
+  d.putSquare("t2.f16", t2, m, np, C, 2);
+  d.putDev("cn_scale.f32", W(pre + ".centerNormScale"), C * 4);
+  d.putDev("cn_offset.f32", W(pre + ".centerNormOffset"), C * 4);
+  d.putDev("wout.f16", Wh(pre + ".outputProjection"), (size_t)C * C * 2);
+  fprintf(stderr, "dumped triOut call %d to %s\n", d.call, d.out().c_str());
+  if (d.call == d.at + 1) { fflush(stdout); fflush(stderr); _exit(0); }
+}
 template <class TA>
 void triIn128(const float* pair, const float* mask, const std::string& pre, const std::string& pg,
               TA* a, TA* b, half* t2, int n, int np, size_t cs) {
+  dumpTriIn(pair, mask, pre, pg, n, np);
   triInRaw<TA>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pg), Wh(pre + ".gatingLinear"),
                nullptr, a, b, t2, n, np, cs);
 }
@@ -894,6 +966,7 @@ void triOutRaw(const TP* prod, const float* cnScale, const float* cnOffset, cons
 }
 template <class TP>
 void triOut128(const TP* prod, const std::string& pre, const half* t2, float* pair, int n, int np, size_t cs) {
+  dumpTriOut(prod, pre, t2, n, np, cs);
   triOutRaw<TP>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"), nullptr,
                 t2, pair, n, np, cs);
 }
