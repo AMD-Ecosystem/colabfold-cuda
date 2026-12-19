@@ -1,9 +1,10 @@
 """af3-any-model's JAX AlphaFold 2 on the native port's OWN input: the oracle every CUDA stage is held to.
 
-    <python with af3-any-model> af2/oracle.py af2/data-test59 \
-        --weights af2/weights-model_1_ptm --out af2/data-test59/oracle
+    PYTHONPATH="$REFERENCE/src" python af2/oracle.py af2/data-6mrr \
+        --params "$PARAMS" --reference "$REFERENCE" \
+        --weights af2/weights-model_1_ptm --out af2/data-6mrr/oracle
 
-It reads the features af2/export_input.mjs wrote (pass 0), builds the batch the reference's
+It reads the features cpp/featurise/af2-featurise wrote (pass 0), builds the batch the reference's
 multimer graph reads from exactly those arrays - no featurisation of its own, so a difference is the
 network's - and runs RunModel.apply in float32 (no bfloat16, XLA attention). Stages are tapped by
 running the same network with fewer blocks (the stacked params sliced to match):

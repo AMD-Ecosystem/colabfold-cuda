@@ -276,6 +276,7 @@ There is no `gate.py` for omm. Its checks need OpenMM in Python and a GPU:
 ```
 python omm/openmm/test_parity.py [--system=dhfr] [--only=name,...]       # each NonbondedForce setting against stock OpenMM's PME in double
 python omm/openmm/test_integrator.py [--system=dhfr] [--only=name,...]   # omm's integrators against what a user does between steps
+python omm/openmm/test_units.py                                           # the integrators' arguments as floats and as openmm.unit quantities (no GPU)
 python omm/tools/validate.py nve|nvt|npt --system=dhfr --sys-file=dhfr.ommsys --ps=200   # long runs against stock OpenMM: drift, energy, density
 ```
 
@@ -286,7 +287,7 @@ the export above; or `--arms=omm,stock` without them). Each test prints ok or FA
 
 ESP is by Liang, Lu, Barnett, Greengard and Jiang ([arXiv:2505.09727](https://arxiv.org/abs/2505.09727)). The physics,
 force fields and the plugin interface are OpenMM's. The code here is the repository's own (see the top-level
-[README](../README.md)); `relax/lbfgs` is liblbfgs (Copyright (c) 1990 Jorge Nocedal, 2007-2010 Naoaki Okazaki), under
+[README](../README.md)); `cpp/relax/lbfgs` is liblbfgs (Copyright (c) 1990 Jorge Nocedal, 2007-2010 Naoaki Okazaki), under
 the permission notice in its own files.
 
 ## Layout

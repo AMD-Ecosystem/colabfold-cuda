@@ -79,7 +79,8 @@ static std::string writeWarmInput(int T, int A) {
 // written - every weight conversion, cuBLAS plan and kernel module loaded while the real input is exported
 static LF_TLS bool saveEmbeddings = false, embeddingsOnly = false;
 struct Opts { std::string dir, oracle, out; uint64_t seed; SamplerSettings sampler; bool profile; bool stepsGiven = false;
-              int passes = 0; InferenceOptions options; bool savePlm = false; bool seedGiven = false; };     // (--passes=N: the trunk's passes; 0 the bundle's, meta/loops + 1, else 4)
+              int passes = 0; InferenceOptions options; bool savePlm = false; bool seedGiven = false;     // (--passes=N: the trunk's passes; 0 the bundle's, meta/loops + 1, else 4)
+              int samples = 1; };   // (--samples=N: diffusion samples from the one trunk, foldInput)
 // --frames=DIR: the trunk's contact map (contacts-00-of-01.u8, a byte a pair) and every sampler step's
 // prediction (frame-SSSS-NNNN.pdb), written through common.cuh's AsyncTap so the fold does not wait for them
 static std::string FRAMES_DIR;
@@ -107,7 +108,7 @@ __global__ void contactsK(const float* logits, const int* contactBins, float* ou
 // default here (sampler.cuh). Its MSA depth 1024 and 10% column mask (msa.cuh, each pass its own row draw) and its
 // lm_dropout 0.3 (trunk.cuh, EF2_FOLD_LM_DROPOUT) are this port's defaults
 constexpr int RUN_DEFAULT_PASSES = 21;
-static int foldInput(const Opts& o, bool warm) {
+static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   const std::string& oracle = o.oracle; const std::string& out = o.out;   // --seed, else the job's modelSeeds[0] (the featuriser's job.seed, af3's rule), else 0
   uint64_t seed = o.seedGiven || !M.has("job.seed") ? o.seed : (uint64_t)M.meta("job.seed");
   // a bundle that states its sampler (the released models: tools/export_esmfold2_trunk.py) is sampled with its
@@ -136,6 +137,13 @@ static int foldInput(const Opts& o, bool warm) {
     }
   }
   if (opts.lmDropout < 0) opts.lmDropout = EF2_FOLD_LM_DROPOUT;
+  // --samples=N: N diffusion samples from the one trunk. Sample k is the sampler from seed + (k << 32), so sample 0 is
+  // the one-sample fold bit for bit; each is scored by the whole confidence head (below), the best written as --out
+  const int NSAMP = warm ? 1 : o.samples;
+  if (NSAMP > 1 && (!oracle.empty() || !FRAMES_DIR.empty() || embeddingsOnly)) {
+    fprintf(stderr, "--samples=N: one sample with %s\n", !oracle.empty() ? "--oracle" : !FRAMES_DIR.empty() ? "--frames" : "--embeddings-only");
+    return 1;
+  }
   if (hasMsaEncoder() && !opts.msaDepth) opts.msaDepth = (int)M.meta("meta/msaMaxDepth");
   bool profile = o.profile && !warm;
   auto say = [&](const char* fmt, auto... v) { if (!warm && mg::RANK == 0) printf(fmt, v...); };
@@ -165,19 +173,31 @@ static int foldInput(const Opts& o, bool warm) {
   // The idle tower's bytes are room the fold may have. Held as codes (6.35 GB of ESM-C 6B) it is read by nothing once the
   // language model has run, so where the fast bf16 trunk's footprint (6x the f32 pair: ef2Pair16) misses the room by less
   // than that, the fold counts them and the tower leaves the card after the language model (read back at the next fold's
-  // start, as a tower parked for want of room is). Hopper alone: the footprint was measured there
+  // start, as a tower parked for want of room is). The 6x footprint was measured on Hopper.
+  size_t copyAllowance = size_t(-1);
   bool towerLent = false;
   size_t towerBytes = 0;
   for (auto& sg : M.segs) towerBytes += sg.residentBytes;
-  if (mg::WORLD == 1 && !warm && !check && !SHORT_PAIR_ROOM && towerBytes && FAST && e.pair == 256 && hopperKernels()) {
-    // (a tower the last fold parked comes back before the language model: the room as it will be with it on the card,
-    //  so a served job judges its paths as the same fold run alone does)
-    size_t own = shortPairRoomHere();
-    if (M.residentParked()) { own = own > towerBytes ? own - towerBytes : 0; SHORT_PAIR_OWN = std::max<size_t>(own, 1); }
-    const double want = 6.0 * T * T * e.pair * 4;
-    if (want > (double)own && want <= (double)(own + towerBytes)) {
-      SHORT_PAIR_OWN = own + towerBytes; towerLent = true;
-      say("the tower's %.2f GB counted as room: it leaves the card after the language model\n", towerBytes / 1e9);
+  if (mg::WORLD == 1 && !warm && !check && !SHORT_PAIR_ROOM && FAST && e.pair == 256) {
+    const bool hopper = hopperKernels();
+    const size_t live = shortPairRoomHere();
+    const size_t missing = M.residentParked() ? towerBytes : 0;
+    const size_t own = live > missing ? live - missing : 0;
+    // A parked tower is already included in live. Only lend memory that can
+    // actually be released before the trunk, even if another process grew.
+    const size_t reclaimable = live + (towerBytes - missing) + TOWER_W8_BYTES;
+    const size_t cold = residentLimit ? residentLimit : own;
+    const double want = (hopper ? 6.0 : SHORT_PAIR_TIMES) * T * T * e.pair * 4;
+    const bool lend = hopper && want > cold && want <= cold + towerBytes;
+    if (residentLimit || lend) {
+      const size_t limit = cold + (lend ? towerBytes : 0);
+      SHORT_PAIR_OWN = std::max<size_t>(1, std::min(limit, reclaimable));
+      if (want <= SHORT_PAIR_OWN) {
+        towerLent = want > own;
+        // The LM may recreate projections released by the preceding fold.
+        if (!towerLent) copyAllowance = own - (size_t)want + TOWER_W8_BYTES;
+      }
+      if (proc().mem) fprintf(stderr, "  memory room for the ordinary paths %.2f GB (resident limit)\n", SHORT_PAIR_OWN / 1e9);
     }
   }
   // ONE card short of room for a released model's pairs whole (z, z_init and the injection f32: 93 GB at 5,500 tokens)
@@ -276,10 +296,13 @@ static int foldInput(const Opts& o, bool warm) {
   // (never in the warm-up: it runs while the tower is still being copied up, and freeing the copy under the upload
   // killed the process - "cannot put a model.bin on the device" - whenever room was short and the upload slow)
   // (several GPUs fold once and always give it back: 23,000 tokens on 8 x 80 GB ran out 0.13 GB short with it held)
-  if (towerCodes && !warm && (split || towerLent || !roomFor(3 * (size_t)T * T * e.pair * 4, { "tower.w16" }))) {
+  if (!warm && (towerCodes || !TOWER_W8_MEM.empty()) &&
+      (split || towerLent || TOWER_W8_BYTES > copyAllowance || !roomFor(3 * (size_t)T * T * e.pair * 4, { "tower.w16" }))) {
     releaseScratch({ "tower.", "esmc." });
     if (!streamZ) releaseScratch({ "shim." });     // (a streamed z_init reads shim.tokens later)
-    say("tower parked off the device: %.2f GB\n", M.parkResident() / 1e9);
+    // Rebuild the FP8 projections on demand, keeping the precision decision across served jobs.
+    if (!TOWER_W8_MEM.empty()) dropTowerCopies(towerW8Cache());
+    if (towerCodes) say("tower parked off the device: %.2f GB\n", M.parkResident() / 1e9);
   }
   // the language model's pair is read once a pass, to seed the injection: on a card without room beside it for the
   // trunk's three pairs it waits in pinned host memory and is copied in each pass (four 3.1 GB pairs at 1,750 tokens
@@ -540,6 +563,8 @@ static int foldInput(const Opts& o, bool warm) {
     };
   }
   std::vector<float> coords = sample(dn, sampler, seed, &stepsRun);
+  std::vector<std::vector<float>> moreCoords;   // (samples 1 ..: the same denoiser, the sampler's seed + (k << 32))
+  for (int k = 1; k < NSAMP; ++k) moreCoords.push_back(sample(dn, sampler, seed + ((uint64_t)k << 32)));
   FRAME_HOOK = nullptr;
   if (!FRAMES_DIR.empty()) TAP().drain();
   mem("sampler");
@@ -547,7 +572,9 @@ static int foldInput(const Opts& o, bool warm) {
   // (the sampler's gathered attention rows given back: a small buffer that alone held a 1 GB shared segment through
   // the sharded confidence head, which was 0.6 GB short at 16,549 tokens on 8 x 40 GB)
   if (split) mg::release({ "ef2.tok.oh" }, mg::FREE);
-  say("sampler %.1f ms (%d steps)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), stepsRun);
+  say("sampler %.1f ms (%d steps", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), stepsRun);
+  if (NSAMP > 1) say(" x %d samples", NSAMP);
+  say(")\n");
   if (!M.has("f/confidence/pae")) {
     fprintf(stderr, "the weights carry no confidence head: export them from model-esmfold2-conf-f32 (see dev/ef2.md)\n");
     return 1;
@@ -559,25 +586,79 @@ static int foldInput(const Opts& o, bool warm) {
   t0 = std::chrono::steady_clock::now();
   float* xd = upload(coords.data(), (size_t)A * 3);
   Confidence conf;
+  // Several samples: every sample gets the same call, on the same trunk pair. The bf16 heads (z16Kept, the parked pair in
+  // PARK_HOST, a rank's share) take keepPair: they leave the trunk pair as it came and rebuild their residual from it,
+  // no copy. The f32 head works in place over z, so z is copied to (pinned) host memory before sample 0's call and put
+  // back before each later one - on the host so that sample 0's call sees the device exactly as a one-sample fold does:
+  // the head's precision paths are chosen by the room left (shortPair, roomFor). Each sample is written as it is
+  // scored; only the best one's confidences are kept.
+  std::vector<int> asymH(T); CK(cudaMemcpy(asymH.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
+  bool chains = false; for (int t = 1; t < T; ++t) chains |= asymH[t] != asymH[0];
+  auto rankScore = [&](const Confidence& c) { return chains ? 0.8 * c.iptm + 0.2 * c.ptm : c.ptm; };
+  const bool keepPair = NSAMP > 1;
+  void* pairAt = nullptr; size_t pairBytes = 0;   // (the f32 head's z, to copy and put back)
+  static LF_TLS void* snap = nullptr; static LF_TLS size_t snapHave = 0; static LF_TLS bool snapPinned = false;   // (a rank's, grown, kept for the process)
+  auto snapshot = [&]() {
+    if (NSAMP == 1 || !pairBytes) return;
+    if (snapHave < pairBytes) {
+      if (snap) { if (snapPinned) CK(lfFreeHost(snap)); else free(snap); }
+      snapPinned = lfMallocHost((char**)&snap, pairBytes) == cudaSuccess;   // (pinned for the copies' speed)
+      if (!snapPinned) { cudaGetLastError(); snap = malloc(pairBytes); }
+      if (!snap) { fprintf(stderr, "--samples: cannot hold a %.2f GB copy of the trunk pair in host memory\n", pairBytes / 1e9); lfExit(1); }
+      snapHave = pairBytes;
+    }
+    CK(cudaStreamSynchronize(STREAM));
+    CK(cudaMemcpy(snap, pairAt, pairBytes, cudaMemcpyDeviceToHost));
+  };
+  auto restore = [&](int k) {
+    CK(cudaStreamSynchronize(STREAM));
+    if (pairBytes) CK(cudaMemcpy(pairAt, snap, pairBytes, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(xd, moreCoords[k - 1].data(), (size_t)A * 12, cudaMemcpyHostToDevice));
+  };
+  int best = 0;
+  auto scored = [&](int k, Confidence&& c) {   // (sample k's confidences: written beside --out, the best kept as conf)
+    if (NSAMP == 1) { conf = std::move(c); return; }
+    say("  sample %d: mean pLDDT %.2f  pTM %.4f", k, 100 * c.meanPlddt, c.ptm);
+    if (chains) say("  ipTM %.4f", c.iptm);
+    say("  ranking %.4f\n", rankScore(c));
+    if (mg::RANK == 0) {
+      std::string nm = confidenceStem(out) + "_sample" + std::to_string(k) + out.substr(confidenceStem(out).size());
+      std::vector<float> bk(A); for (int a = 0; a < A; ++a) bk[a] = 100.f * c.plddtAtom[a];
+      try { writeStructure(o.dir, nm, k ? moreCoords[k - 1] : coords, bk, T); writeConfidences(nm, T, c, contacts); }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    }
+    if (k == 0 || rankScore(c) > rankScore(conf)) { conf = std::move(c); best = k; }
+  };
   if (split) {                          // (several GPUs: the head sharded as the trunk is - mgtrunk.cuh - then the others leave)
     unparkShareEf2(T, C, shareKept);
-    conf = confidenceHeadSharded(T, A, sInputs, Si, xd, shareKept, opts.scores);
+    for (int k = 0; k < NSAMP; ++k) {
+      if (k) restore(k);
+      scored(k, confidenceHeadSharded(T, A, sInputs, Si, xd, shareKept, opts.scores, keepPair));
+    }
     mg::release({ "" }, mg::FINAL);
     if (mg::RANK != 0) mg::leave();
     mg::finish();
     mg::WORLD = 1; SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr; EF2_SPLIT = false;
   } else {
-    if (EF2_Z16) releaseScratch();              // (the head reads the parked bf16 pair itself: zTrunk null)
-    conf = confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, true, z16Kept, !warm && opts.scores);   // (z is read by nothing after)
+    if (!EF2_Z16) { pairAt = z; pairBytes = (size_t)T * T * C * 4; }
+    snapshot();
+    for (int k = 0; k < NSAMP; ++k) {
+      if (k) restore(k);
+      if (EF2_Z16) releaseScratch();              // (the head reads the parked bf16 pair itself: zTrunk null)
+      scored(k, confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, true, z16Kept, !warm && opts.scores,
+                               keepPair && EF2_Z16));   // (z is read by nothing after)
+    }
+  }
+  if (NSAMP > 1) {
+    say("best: sample %d\n", best);
+    if (best) coords = moreCoords[best - 1];
   }
   mem("confidence");
   say("confidence %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   std::vector<float> bf(A);
   for (int a = 0; a < A; ++a) bf[a] = 100.f * conf.plddtAtom[a];
   say("mean pLDDT %.2f  pTM %.4f", 100 * conf.meanPlddt, conf.ptm);
-  { bool chains = false; std::vector<int> asym(T); CK(cudaMemcpy(asym.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
-    for (int t = 1; t < T; ++t) chains |= asym[t] != asym[0];
-    if (chains) say("  ipTM %.4f", conf.iptm); }
+  if (chains) say("  ipTM %.4f", conf.iptm);
   say("\n");
   try { if (!warm) { writeStructure(o.dir, out, coords, bf, T); writeConfidences(out, T, conf, contacts); } }   // (a structure it cannot write: named, and the job ends - #6)
   catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
@@ -599,13 +680,19 @@ static bool inputsWindowFlag(const char* f) {
   INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30;
   return true;
 }
+// --samples=N, 1 <= N <= 64
+static bool samplesFlag(const char* v, int& n) {
+  char* end = nullptr; const long k = strtol(v, &end, 10);
+  if (!*v || *end || k < 1 || k > 64) { fprintf(stderr, "--samples=N takes 1 <= N <= 64\n"); return false; }
+  n = (int)k; return true;
+}
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--exact]\n"); return 1; }
   InferenceOptions options;
   // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (af3's common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
   bool savePlm = false;
-  std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0; bool defaults = false; bool seedGiven = false;
+  std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0; bool defaults = false; bool seedGiven = false; int samples = 1;
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
     for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
@@ -628,6 +715,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;   // stream the trunk's contacts and the sampler's frames
     else if (!strncmp(argv[i], "--seed=", 7)) { seed = strtoull(argv[i] + 7, nullptr, 10); seedGiven = true; }
     else if (!strncmp(argv[i], "--steps=", 8)) { sampler.steps = atoi(argv[i] + 8); stepsGiven = true; }
+    else if (!strncmp(argv[i], "--samples=", 10)) { if (!samplesFlag(argv[i] + 10, samples)) return 1; }
     else if (!strcmp(argv[i], "--defaults")) defaults = true;         // biohub's fold(): 21 passes (RUN_DEFAULT_PASSES)
     else if (!strncmp(argv[i], "--passes=", 9)) {                     // the trunk's passes (the bundle's when absent)
       passes = atoi(argv[i] + 9);
@@ -698,7 +786,7 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "--save-plm-embeddings requires one local ESMFold2 job\n");
     return 1;
   }
-  Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes, options, savePlm, seedGiven};
+  Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes, options, savePlm, seedGiven, samples};
   // The warm-up runs WHILE the weights go up (0.24 s for 2.9 GB, the GPU otherwise idle): its kernels
   // read a copy still arriving, so its answers are garbage, and everything derived from the weights
   // is forgotten after it. The warm fold needs only the shapes - it loads every kernel module and
@@ -749,9 +837,12 @@ static int foldMain(int argc, char** argv) {
   }
   if (!serveDir.empty()) {
     // (the input argument is unused: each job names its own) - the job's flags, a fold's own settings as a cold fold
-    // takes them: --out, --seed, --steps, --passes, the sampler's, --frames, --inputs-window, --profile, and the
+    // takes them: --out, --seed, --steps, --samples, --passes, the sampler's, --frames, --inputs-window, --profile, and the
     // precision where it is the server's, each job from the server's own. 🔴 ANY OTHER FLAG IS REFUSED BY NAME: this
     // loop had no else, and a flag it did not know folded as though it were not there
+    // Measure before any job can park the tower. Temporary savings must not
+    // move the following fold across the shortPair precision threshold.
+    const size_t residentRoom = shortPairRoomHere();
     const int window0 = INPUTS_HALF_WINDOW; const std::string draw0 = EF2_MSA_DRAW;
     serveJobs(serveDir, "ef2", [&](const std::string& input, const std::vector<std::string>& flags) {
       Opts j = o; j.dir = input; j.out = "fold.pdb"; FRAMES_DIR.clear(); INPUTS_HALF_WINDOW = window0; EF2_MSA_DRAW = draw0;
@@ -760,6 +851,7 @@ static int foldMain(int argc, char** argv) {
         if (!f.compare(0, 6, "--out=")) j.out = f.substr(6);
         else if (!f.compare(0, 7, "--seed=")) { j.seed = strtoull(f.c_str() + 7, nullptr, 10); j.seedGiven = true; }
         else if (!f.compare(0, 8, "--steps=")) { j.sampler.steps = atoi(f.c_str() + 8); j.stepsGiven = true; }
+        else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, j.samples)) return 1; }
         else if (f == "--defaults") jobDefaults = true;
         else if (!f.compare(0, 9, "--passes=")) {
           jobPasses = true;
@@ -780,7 +872,7 @@ static int foldMain(int argc, char** argv) {
           }
         }
         else {
-          fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, --steps, "
+          fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, --steps, --samples, "
                           "--passes, --defaults, --msa-draw, inference and sampler options, --frames, --inputs-window, --profile); the rest are the server's, given "
                           "when it starts\n", f.c_str());
           return 1;
@@ -790,7 +882,10 @@ static int foldMain(int argc, char** argv) {
       if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
       M.load(input);
-      int code = foldInput(j, false);
+      size_t inputBytes = 0;
+      for (size_t i = seg; i < M.segs.size(); ++i) inputBytes += M.segs[i].deviceBytes;
+      const size_t limit = residentRoom > inputBytes ? residentRoom - inputBytes : 1;
+      int code = foldInput(j, false, limit);
       CK(cudaStreamSynchronize(STREAM));
       forgetEntries(M.unload(seg));
       return code;

@@ -65,6 +65,12 @@ carries any of them is refused by name rather than folded without it, and so are
   another MMseqs2 server instead (your own).
 - `--a3m=<a.a3m>[,<b.a3m>]` - one alignment per chain (one file for a single chain); `--paired-a3m=` gives a
   complex's paired rows.
+- `--pair-by=species` (or `taxid`) - pair a complex's per-chain alignments as AlphaFold-Multimer does, by organism:
+  each row labelled by the UniProt mnemonic ending `RepID=` in a UniRef100 header (`taxid`: that header's `TaxID=`,
+  stricter, since mnemonics such as `9CETA` are groups of organisms), then AlphaFold-Multimer 2.3's pairing,
+  deduplication and 2,048-row crop. The rows are written beside the input as `pair.<n>.paired.a3m` and
+  `pair.<n>.unpaired.a3m`. Rows with equal similarity to the query keep their alignment order, where AlphaFold's
+  quicksort leaves that order to numpy and the CPU.
 - `--max-msa=512`, `--max-extra=1024` - the number of cluster centres and extra rows; `--seed=N` seeds which rows
   are sampled (default: the first of the job's `modelSeeds`, else 0).
 
@@ -133,7 +139,7 @@ See the [dropout tests](../dev/af2-dropout.md) for a reproducible mask compariso
 | `--recycles=N` | 3 | N+1 passes through the network |
 | `--use-dropout` | off | inference-time dropout for monomers, seeded by `--seed=N` |
 | `--tolerance=<A>` | off | stop early once a pass moves the structure less than this (ColabFold's rule, from the second pass on) |
-| `--defaults` | | ColabFold 1.6.3's own settings for the model where the command sets none (`cpp/featurise/run_defaults.h`, from AlphaFold's `config.py`): monomer models 3 recycles, no early stop, 512 MSA rows and 5,120 extra (models 1, 3, 4) or 1,024 (2, 5); multimer v3 models 20 recycles, stopping at 0.5 A, 508 rows and 2,048 extra (models 1-3) or 1,152 (4, 5). ColabFold folds all five models and ranks them; this folds the one `--model` names. With a template ColabFold takes models 1 and 2 to 508 rows, which this does not |
+| `--defaults` | | ColabFold 1.6.3's own settings for the model where the command sets none (`cpp/featurise/run_defaults.h`, from AlphaFold's `config.py`): monomer models 3 recycles, no early stop, 512 MSA rows (508 with a template, models 1 and 2) and 5,120 extra; multimer v3 models 20 recycles, stopping at 0.5 A, 508 rows and 2,048 extra. These are the depths ColabFold actually runs every model at, not `config.py`'s per-model ones (1,024 extra for monomer 2 and 5, 1,152 for multimer 4 and 5): it compiles model 3 (and model 1 with templates) and swaps the other models' weights into those. ColabFold folds all five models and ranks them; this folds the one `--model` names |
 | `--frames=<dir>` | | write every pass's result as it lands (see "Watching a fold") |
 | `--relax` | | AlphaFold 2's Amber relaxation of the fold, as `run_alphafold.py` runs it, natively on the GPU ([`omm/relax`](../omm/relax/README.md)): writes `<stem>_relaxed.pdb` beside the fold |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
@@ -146,6 +152,13 @@ Advanced options:
 | `--no-fp8` | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
 | `--mem` | prints the device memory in use at each phase, and the largest scratch buffers |
 | `--profile` | prints the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`; on an AMD GPU, ROCm's rocprofiler-sdk) |
+
+### Many folds
+
+`--batch=<file>`, `--serve=<dir>` and `--server=<dir>` fold many inputs on one warm process
+([Many folds](../README.md#many-folds)). A line or a served job may set its own `--seed`, `--recycles`,
+`--tolerance`, `--use-dropout` (monomers), `--raw-confidences`, `--relax` and `--frames`; the model is the command's.
+Each output is byte-identical to folding that input alone.
 
 ## Output
 
