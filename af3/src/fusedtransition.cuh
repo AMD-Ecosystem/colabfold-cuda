@@ -685,8 +685,48 @@ inline bool fusedTransitionRaw(float* x, size_t rows, int C, int I, const float*
   else fusedTransitionAt<8, RELU>(x, rows, I, lnScale, lnOffset, W1, W2, b1, b2);
   return true;
 }
+// Development hook for dev/spike/transition: CF_DUMP_TRANSITION=DIR logs every call to stderr and writes the inputs of
+// calls CF_DUMP_TRANSITION_AT and the one after it (counted from 0, default 0), the first CF_DUMP_TRANSITION_ROWS rows
+// (default 2^18), to DIR/call<k>/ in the harness's dump format, and exits after the second.
+inline void dumpTransitionInputs(const float* x, size_t rows, int C, int I, const std::string& pre) {
+  static const char* dir = getenv("CF_DUMP_TRANSITION");
+  if (!dir) return;
+  static int call = 0;
+  static const int at = getenv("CF_DUMP_TRANSITION_AT") ? atoi(getenv("CF_DUMP_TRANSITION_AT")) : 0;
+  static const size_t want = getenv("CF_DUMP_TRANSITION_ROWS") ? atol(getenv("CF_DUMP_TRANSITION_ROWS")) : (size_t)1 << 18;
+  const int k = call++;
+  fprintf(stderr, "transition call %d: %s rows %zu C %d I %d pair %s\n", k, pre.c_str(), rows, C, I, PAIR16 ? "bf16" : "f32");
+  if (k < at || k > at + 1) return;
+  const size_t r = std::min(rows, want), xBytes = r * C * (PAIR16 ? 2 : 4);
+  std::vector<char> hx(xBytes);
+  std::vector<float> sc(C), of(C);
+  std::vector<half> w1((size_t)C * 2 * I), w2((size_t)I * C);
+  CK(cudaStreamSynchronize(STREAM));
+  CK(cudaMemcpy(hx.data(), x, xBytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(sc.data(), W(pre + ".inputLayerNormScale"), C * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(of.data(), W(pre + ".inputLayerNormOffset"), C * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(w1.data(), Wh(pre + ".transition1"), w1.size() * 2, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(w2.data(), Wh(pre + ".transition2"), w2.size() * 2, cudaMemcpyDeviceToHost));
+  const std::string out = std::string(dir) + "/call" + std::to_string(k);
+  if (mkdir(out.c_str(), 0755) != 0 && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", out.c_str()); lfExit(1); }
+  auto put = [&](const std::string& name, const void* p, size_t bytes) {
+    FILE* f = fopen((out + "/" + name).c_str(), "wb");
+    if (!f || fwrite(p, 1, bytes, f) != bytes || fclose(f) != 0) { fprintf(stderr, "cannot write %s/%s\n", out.c_str(), name.c_str()); lfExit(1); }
+  };
+  put(PAIR16 ? "x.bf16" : "x.f32", hx.data(), xBytes);
+  put("ln_scale.f32", sc.data(), C * 4);
+  put("ln_offset.f32", of.data(), C * 4);
+  put("w1.f16", w1.data(), w1.size() * 2);
+  put("w2.f16", w2.data(), w2.size() * 2);
+  const std::string meta = std::to_string(r) + " " + std::to_string(C) + " " + std::to_string(I) + " " + (PAIR16 ? "bf16" : "f32") +
+                           " " + std::to_string(rows) + "\n";
+  put("meta.txt", meta.data(), meta.size());
+  fprintf(stderr, "dumped transition call %d (%zu of %zu rows) to %s\n", k, r, rows, out.c_str());
+  if (k == at + 1) { fflush(stdout); fflush(stderr); _exit(0); }
+}
 inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::string& pre) {
   if (C != 128 || I % FT_NC) return false;
+  dumpTransitionInputs(x, rows, C, I, pre);
   // a B200: the AF3 form on tcgen05 (pair_tc5.cuh)
   if (ptc::transTcRun(PAIR16, x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                       Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
