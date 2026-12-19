@@ -369,7 +369,7 @@ __global__ void __launch_bounds__(128, 4) swaWindowK(const float* __restrict__ q
     if (rq + u <= r1) ctx[(size_t)valid[rq + u] * C + head * 32 + lane] = acc[u] / l[u];
 }
 __device__ __forceinline__ void swaLdsm4(uint32_t r[4], const void* smem) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 750
   ldsm4(r, smem);      // (Volta: flash.cuh's emulations)
 #else
   uint32_t a = (uint32_t)__cvta_generic_to_shared(smem);
@@ -378,7 +378,7 @@ __device__ __forceinline__ void swaLdsm4(uint32_t r[4], const void* smem) {
 #endif
 }
 __device__ __forceinline__ void swaLdsm4t(uint32_t r[4], const void* smem) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH < 750
   ldsm4t(r, smem);
 #else
   uint32_t a = (uint32_t)__cvta_generic_to_shared(smem);
@@ -389,7 +389,7 @@ __device__ __forceinline__ void swaLdsm4t(uint32_t r[4], const void* smem) {
 template <bool BF16 = true>
 __device__ __forceinline__ void swaMma16816(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
   if constexpr (BF16) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
     asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
@@ -397,13 +397,13 @@ __device__ __forceinline__ void swaMma16816(float d[4], const uint32_t a[4], uin
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #endif
   } else {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
     asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#elif __CUDA_ARCH__ < 750
+#elif LF_CUDA_ARCH < 750
     mma16816(d, a, b0, b1);
 #else
     asm volatile(
@@ -420,7 +420,7 @@ __device__ __forceinline__ void swaMma16816(float d[4], const uint32_t a[4], uin
   }
 }
 __device__ __forceinline__ void swaCpAsync16(void* smem, const void* gmem, bool pred) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
   uint32_t s = (uint32_t)__cvta_generic_to_shared(smem);
   int srcBytes = pred ? 16 : 0;
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(gmem), "r"(srcBytes) : "memory");
@@ -458,7 +458,7 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
     swaCpAsync16(Kw + key * 32 + cs, kPtr, live);
     swaCpAsync16(Vw + key * 32 + cs, vPtr, live);
   }
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
   asm volatile("cp.async.commit_group;\n" ::: "memory");
 #endif
   const int rq0 = r0 + g, rq1 = rq0 + 8;
@@ -472,7 +472,7 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
     qa[ks][2] = __ldg(reinterpret_cast<const uint32_t*>(qkv16 + (size_t)a0 * 3 * C + head * 32 + e + 8));
     qa[ks][3] = __ldg(reinterpret_cast<const uint32_t*>(qkv16 + (size_t)a1 * 3 * C + head * 32 + e + 8));
   }
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
   asm volatile("cp.async.wait_group 0;\n" ::: "memory");
 #endif
   __syncwarp();

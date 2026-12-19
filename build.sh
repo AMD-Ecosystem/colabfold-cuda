@@ -53,7 +53,7 @@ done
 if [ ${#ports[@]} = 0 ]; then ports=(af3 af2 ef2); [ -z "$hipcc_bin" ] || ports=(af3 af2); fi
 for port in "${ports[@]}"; do      # (named before anything is forked: a typo must not leave half a build running)
   case "$port" in af3|af2|plm|ef2|msap|mfold|bioemu2|rfd4p|featurise) ;; *) echo "unknown port $port (af3, af2, plm, ef2, msap, mfold, bioemu2, rfd4p, featurise)" >&2; exit 1 ;; esac
-  [ -z "$hipcc_bin" ] || case "$port" in af3|af2|featurise) ;; *) echo "$port is not yet available on ROCm (af3, af2)" >&2; exit 1 ;; esac
+  [ -z "$hipcc_bin" ] || case "$port" in af3|af2|ef2|featurise) ;; *) echo "$port is not yet available on ROCm (af3, af2, ef2)" >&2; exit 1 ;; esac
 done
 cc="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d '. ')"
 arch="sm_$cc"; [ "$cc" = 100 ] && arch=sm_100a   # (a B200: the arch-specific target, which carries the tcgen05 kernels)

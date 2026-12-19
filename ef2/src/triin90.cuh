@@ -11,6 +11,19 @@
 #include <cuda_bf16.h>
 #include <utility>
 
+#if defined(__HIP__)     // (AMD GPUs have no wgmma or TMA: never used, and the trunk takes its generic kernels)
+namespace tri90 {
+constexpr int CZ = 256, TI = 1024;
+inline const float* ONES_MASK = nullptr;
+inline bool use(int) { return false; }
+inline bool useTrans(size_t, int) { return false; }
+template <class... A> inline void triIn(A&&...) {}
+template <class... A> inline void transition(A&&...) {}
+template <class... A> inline void triOut(A&&...) {}
+template <class... A> inline void triOutGated(A&&...) {}
+}  // namespace tri90
+#else
+
 namespace tri90 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 #define LF_TRI90 1
@@ -537,3 +550,4 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, _
 #undef T90_LAUNCH
 }
 }  // namespace tri90
+#endif

@@ -16,12 +16,13 @@
 #include <cstddef>
 #include <type_traits>
 #include "fp8tri.h"
+#include "../../af3/src/arch.cuh"   // (LF_CUDA_ARCH only: the paths a HIP build takes)
 namespace f8t {
 using F8 = __nv_fp8_e4m3;
 constexpr float XN_SCALE = 16.f;      // the LayerNorm'd rows' e4m3 scale (af2's f8m::XN_SCALE; ESMFold2's rows peak near 5)
 constexpr int C = 256, NC = 16, CH = NC / 2, KS = C / 32;
 __device__ __forceinline__ void cpAsync16(void* dst, const void* src, bool valid) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
   uint32_t d = (uint32_t)__cvta_generic_to_shared(dst);
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(d), "l"(src), "r"(valid ? 16 : 0) : "memory");
 #else
@@ -29,21 +30,25 @@ __device__ __forceinline__ void cpAsync16(void* dst, const void* src, bool valid
 #endif
 }
 __device__ __forceinline__ void cpCommit() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
   asm volatile("cp.async.commit_group;" ::: "memory");
 #endif
 }
 template <int N> __device__ __forceinline__ void cpWait() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(LF_CUDA_ARCH) || LF_CUDA_ARCH >= 800
   asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
 #endif
 }
 __device__ __forceinline__ void ldsm4(uint32_t* r, const void* p) {
+#if defined(__HIP__)     // (AMD GPUs: the e4m3 kernel's body is compiled out, LF_T8_DEVICE, so this is never called)
+  (void)r; (void)p; __builtin_trap();
+#else
   uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
+#endif
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH >= 890 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204
 #define LF_T8_DEVICE 1
 __device__ __forceinline__ void mma8f(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -53,7 +58,11 @@ __device__ __forceinline__ void mma8f(float* c, const uint32_t* a, uint32_t b0, 
 #define LF_T8_DEVICE 0
 #endif
 __device__ __forceinline__ float sigmH(float x) {
+#if defined(__HIP__)
+  return 1.f / (1.f + __expf(-x));
+#else
   float t; asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * x)); return fmaf(0.5f, t, 0.5f);
+#endif
 }
 __device__ __forceinline__ uint32_t h2e4(uint32_t h) {    // two f16 (a half2 word) -> two e4m3 in the low 16 bits
   __half2_raw r; r.x = (unsigned short)(h & 0xFFFF); r.y = (unsigned short)(h >> 16);

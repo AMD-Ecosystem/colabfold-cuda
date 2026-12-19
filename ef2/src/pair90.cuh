@@ -11,6 +11,7 @@
 // The design follows biohub's esm 3.5.1 "fast" Hopper kernels (opt_core's transition and trimul_native output kernel).
 #pragma once
 #include "triin90.cuh"
+#if !defined(__HIP__)     // (AMD GPUs: never taken, as triin90.cuh)
 
 namespace tri90 {
 constexpr int TI = 1024, BH = 64, NHC = TI / BH;                    // hidden width, its slices
@@ -646,3 +647,4 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   triOutG90K<<<grid, NTHR, G_SMEM, STREAM>>>(p);
 }
 }  // namespace tri90
+#endif
