@@ -104,6 +104,7 @@ inline FILE* openOut(const std::string& path, const char* mode) {
 struct ProcessSettings {
   bool noFp8 = false;            // --no-fp8: no FP8 form on any card (fp8Tensor() false)
   bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
+  bool noMfmaAttn = false;       // --no-mfma-attn: flashGrid2R for the grid attention on gfx950 too (flash_mfma.cuh)
 };
 inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)
 inline const ProcessSettings& proc() { return processSettingsHeld(); }
@@ -122,6 +123,7 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
     if (!strcmp(argv[i], "--no-fp8")) s.noFp8 = true;
     else if (!fp8ByDefault && !strcmp(argv[i], "--fp8")) s.noFp8 = false;
     else if (!strcmp(argv[i], "--mem")) s.mem = true;
+    else if (!strcmp(argv[i], "--no-mfma-attn")) s.noMfmaAttn = true;
     else argv[kept++] = argv[i];
   }
   argc = kept;
