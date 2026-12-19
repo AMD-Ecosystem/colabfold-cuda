@@ -1972,11 +1972,61 @@ inline void gridInRaw(const float* pair, const float* lnScale, const float* lnOf
     default: gridInAt<GI_WARPS, 64, C>(pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi);
   }
 }
+// Development hook for dev/spike/grid_in: CF_DUMP_GRIDIN=DIR logs every gridIn128 call to stderr and, of the calls
+// that make the pair bias (the first of each grid attention), writes the inputs of calls CF_DUMP_GRIDIN_AT and the one
+// after it (counted from 0, default 0) to DIR/call<k>/ - the top-left m x m pairs, m = min(n, CF_DUMP_GRIDIN_N)
+// (default 1024), and the weights - in the harness's dump format; and exits after the second.
+inline void dumpGridIn(const float* pair, const std::string& pre, const std::string& wq, int n, size_t q0, size_t rows,
+                       bool tr, const half* Wb, int heads, int stride, bool swap, const uint8_t* kv8, const float* qb,
+                       size_t wlo, size_t whi) {
+  static const char* dir = getenv("CF_DUMP_GRIDIN");
+  if (!dir) return;
+  static int call = -1;
+  static const int at = getenv("CF_DUMP_GRIDIN_AT") ? atoi(getenv("CF_DUMP_GRIDIN_AT")) : 0;
+  static const int want = getenv("CF_DUMP_GRIDIN_N") ? atoi(getenv("CF_DUMP_GRIDIN_N")) : 1024;
+  if (Wb) ++call;
+  fprintf(stderr, "gridIn call %d%s: %s n %d q0 %zu rows %zu tr %d heads %d stride %d swap %d kv8 %d qb %d window %zu..%zu pair %s\n",
+          call, Wb ? " (bias)" : "", pre.c_str(), n, q0, rows, tr, heads, stride, swap, kv8 != nullptr, qb != nullptr, wlo,
+          whi == SIZE_MAX ? rows : whi, PAIR16 ? "bf16" : "f32");
+  if (!Wb || call < at || call > at + 1) return;
+  constexpr int C = 128;
+  const int m = std::min(n, want);
+  CK(cudaStreamSynchronize(STREAM));
+  const std::string out = std::string(dir) + "/call" + std::to_string(call);
+  if (mkdir(out.c_str(), 0755) != 0 && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", out.c_str()); lfExit(1); }
+  auto put = [&](const std::string& name, const void* p, size_t bytes) {
+    FILE* f = fopen((out + "/" + name).c_str(), "wb");
+    if (!f || fwrite(p, 1, bytes, f) != bytes || fclose(f) != 0) { fprintf(stderr, "cannot write %s/%s\n", out.c_str(), name.c_str()); lfExit(1); }
+  };
+  auto putDev = [&](const std::string& name, const void* d, size_t bytes) {
+    std::vector<char> h(bytes);
+    CK(cudaMemcpy(h.data(), d, bytes, cudaMemcpyDeviceToHost));
+    put(name, h.data(), bytes);
+  };
+  const size_t es = PAIR16 ? 2 : 4;
+  std::vector<char> h((size_t)m * m * C * es);
+  for (int i = 0; i < m; ++i)
+    CK(cudaMemcpy(h.data() + (size_t)i * m * C * es, (const char*)pair + (size_t)i * n * C * es, (size_t)m * C * es, cudaMemcpyDeviceToHost));
+  put(PAIR16 ? "pair.bf16" : "pair.f32", h.data(), h.size());
+  putDev("ln_scale.f32", W(pre + ".actNormScale"), C * 4);
+  putDev("ln_offset.f32", W(pre + ".actNormOffset"), C * 4);
+  putDev("wq.f16", Wh(wq), (size_t)C * 4 * C * 2);
+  putDev("wb.f16", Wb, (size_t)C * 16 * 2);
+  if (qb) putDev("qb.f32", qb, C * 4);
+  const size_t chunkRows = (whi == SIZE_MAX ? rows : whi) - wlo;
+  const std::string meta = std::to_string(m) + " " + std::to_string(C) + " " + (PAIR16 ? "bf16" : "f32") + " " + std::to_string(n) +
+                           " " + std::to_string(heads) + " " + std::to_string(tr) + " " + std::to_string(swap) + " " +
+                           std::to_string(chunkRows / n) + "\n";
+  put("meta.txt", meta.data(), meta.size());
+  fprintf(stderr, "dumped gridIn call %d (%d of %d tokens) to %s\n", call, m, n, out.c_str());
+  if (call == at + 1) { fflush(stdout); fflush(stderr); _exit(0); }
+}
 template <int C = 128>
 inline void gridIn128(const float* pair, const std::string& pre, const std::string& wq, half* out, int n, size_t q0,
                       size_t rows, bool tr, const half* Wb = nullptr, half* bias = nullptr, int heads = 0,
                       int stride = 0, bool swap = false, uint8_t* kv8 = nullptr, const float* qb = nullptr,
                       bool wide = false, uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX) {
+  if (C == 128) dumpGridIn(pair, pre, wq, n, q0, rows, tr, Wb, heads, stride, swap, kv8, qb, wlo, whi);
   gridInRaw<C>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(wq), qb ? qb - 3 * C : nullptr, out, n, q0, rows, tr, Wb, bias,
                heads, stride, swap, kv8, wide, vt8, wlo, whi);
 }
