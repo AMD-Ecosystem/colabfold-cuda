@@ -83,6 +83,23 @@ __device__ __forceinline__ float4v mma(half8v a, half8v b, float4v c) {
   return c;   // (not instantiated for any other target: the launchers run on CDNA only)
 #endif
 }
+// c + A B with the product taken from zero and added to c in f32. Measured on an MI355X, an f16 MFMA does not return
+// the exact sum of its products and C rounded once: sixteen products of 1/16 ulp each added to C = 1 leave it 1, and
+// 1 + 2^-24 + 2^-30 comes out 1 (the last bit lost, then rounded as a tie). With a running sum in C the products lose
+// such bits against it; from zero, then one f32 add, the K = 128 dot product's error was 0.79 times as large. Used
+// where the accumulation shows at the output, an f32 pair's update (triOutK, gridOutK); where the output is bf16 or
+// f16 (triInK, gridInK) its rounding hides the difference, and the products accumulate through C.
+__device__ __forceinline__ float4v mmaAdd(half8v a, half8v b, float4v c) {
+  const float4v zero = {};
+#if LF_MFMATRI == 1   // (each 16-deep half from zero too: chained, the emulated gfx942 measured 1.09 times the error)
+  const half4v alo = __builtin_shufflevector(a, a, 0, 1, 2, 3), ahi = __builtin_shufflevector(a, a, 4, 5, 6, 7);
+  const half4v blo = __builtin_shufflevector(b, b, 0, 1, 2, 3), bhi = __builtin_shufflevector(b, b, 4, 5, 6, 7);
+  c += __builtin_amdgcn_mfma_f32_16x16x16f16(alo, blo, zero, 0, 0, 0);
+  return c + __builtin_amdgcn_mfma_f32_16x16x16f16(ahi, bhi, zero, 0, 0, 0);
+#else
+  return c + mma(a, b, zero);
+#endif
+}
 
 // Packed weights, [wavefront][tile][k-block][lane][8]: lane (p, g) of tile t, k-block kb holds W[32 kb + 8g + s][column
 // p of the tile], s = 0 .. 7. Where that comes from, as an index into the first weight followed by the second:
@@ -493,7 +510,7 @@ __global__ void __launch_bounds__(THREADS) triOutK(const __hip_bfloat16* __restr
       blockOperands(xs, rb, x);
       float4v acc = {};
 #pragma unroll
-      for (int kb = 0; kb < KB; ++kb) acc = mma(w[kb], x[kb], acc);
+      for (int kb = 0; kb < KB; ++kb) acc = mmaAdd(w[kb], x[kb], acc);
       if (pr[rb] < 0) continue;
       const half4v gt = *reinterpret_cast<const half4v*>(&gate[rb]);
       float o[4];
@@ -509,21 +526,9 @@ __global__ void __launch_bounds__(THREADS) triOutK(const __hip_bfloat16* __restr
 // on its own with all of Wout in registers (8 tiles, 128 VGPRs), its X^T operands loaded straight from gathered (lane
 // (p, g) reads 16 bytes of row p). The output is D^T = W^T X^T, as triOutK's: the residual's read-modify-write is 8
 // bytes a lane a tile (16 for an f32 pair). The weights are triOutK's packing (tile w at wavefront slot w).
-// Each 32-deep product starts from zero and is added to the accumulator in f32: accumulating through the MFMA's own C
-// operand measured 1.056 times the mma.sync form's error on an f32 pair at 4967 tokens, and up to 1.46 times it on
-// single rows; from zero it is 0.963 times, for 6% to 12% more time. (The other kernels here accumulate through C:
-// their error is the LayerNorm's f16 rounding, which hides it.)
-__device__ __forceinline__ float4v mmaAdd(half8v a, half8v b, float4v c) {
-  const float4v zero = {};
-#if LF_MFMATRI == 1   // (each 16-deep half from zero too: chained, the emulated gfx942 measured 1.09 times the error)
-  const half4v alo = __builtin_shufflevector(a, a, 0, 1, 2, 3), ahi = __builtin_shufflevector(a, a, 4, 5, 6, 7);
-  const half4v blo = __builtin_shufflevector(b, b, 0, 1, 2, 3), bhi = __builtin_shufflevector(b, b, 4, 5, 6, 7);
-  c += __builtin_amdgcn_mfma_f32_16x16x16f16(alo, blo, zero, 0, 0, 0);
-  return c + __builtin_amdgcn_mfma_f32_16x16x16f16(ahi, bhi, zero, 0, 0, 0);
-#else
-  return c + mma(a, b, zero);
-#endif
-}
+// The products accumulate through mmaAdd: through the MFMA's own C operand they measured 1.056 times the mma.sync
+// form's error on an f32 pair at 4967 tokens, and up to 1.46 times it on single rows; from zero, 0.963 times, for 6%
+// to 12% more time.
 constexpr int GO_WAVES = 4, GO_THREADS = GO_WAVES * WAVE, GO_TILES = C / 16;
 
 template <class PT>
