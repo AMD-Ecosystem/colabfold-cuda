@@ -482,7 +482,7 @@ int main(int argc, char** argv) {
   HK(hipGetDeviceProperties(&prop, 0));
   printf("device %s (%s, %d CUs)  impl %s: %s\n", prop.name, prop.gcnArchName, prop.multiProcessorCount, o.impl.c_str(),
          impls().at(o.impl).second);
-  ensureBaselineForm();
+  if (!o.noBaseline) ensureBaselineForm();   // (--no-baseline: a card where ESMFold2 takes another form)
   if (o.sweep) return sweep(o);
   if (o.padtest) return padtest(o);
   Problem p = makeProblem(o);
