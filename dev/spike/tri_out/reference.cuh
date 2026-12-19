@@ -59,7 +59,7 @@ __global__ void __launch_bounds__(TRI_C) outReferenceK(const uint16_t* prod, con
   red[t] = (v - mean) * (v - mean);
   __syncthreads();
   for (int s = C / 2; s; s >>= 1) { if (t < s) red[t] += red[t + s]; __syncthreads(); }
-  xn[t] = (v - mean) / sqrt(red[0] / C + LN_EPS) * cnScale[t] + cnOffset[t];
+  xn[t] = lnAsStored((v - mean) / sqrt(red[0] / C + LN_EPS) * cnScale[t] + cnOffset[t]);
   __syncthreads();
   double y = 0;
   for (int k = 0; k < C; ++k) y += xn[k] * (double)__half2float(wout[(size_t)k * C + t]);
@@ -82,6 +82,7 @@ __global__ void outCompareK(const void* out, const void* x, bool bf16, const dou
       continue;
     }
     ++s.count;
+    s.misround += ov != stored;
     if (!isfinite(ov)) { ++s.nonFinite; continue; }
     const double f = stored - exact;
     s.se += (u - y) * (u - y); s.sr += y * y; s.sf += f * f;
@@ -91,11 +92,13 @@ __global__ void outCompareK(const void* out, const void* x, bool bf16, const dou
     s.se += __shfl_xor(s.se, w); s.sr += __shfl_xor(s.sr, w); s.sf += __shfl_xor(s.sf, w);
     s.maxAbs = fmax(s.maxAbs, __shfl_xor(s.maxAbs, w)); s.refMaxAbs = fmax(s.refMaxAbs, __shfl_xor(s.refMaxAbs, w));
     s.count += __shfl_xor(s.count, w); s.nonFinite += __shfl_xor(s.nonFinite, w); s.big += __shfl_xor(s.big, w);
+    s.misround += __shfl_xor(s.misround, w);
   }
   if ((threadIdx.x & (warpSize - 1)) == 0) {
     atomicAdd(&st->se, s.se); atomicAdd(&st->sr, s.sr); atomicAdd(&st->sf, s.sf);
     atomicMaxPos(&st->maxAbs, s.maxAbs); atomicMaxPos(&st->refMaxAbs, s.refMaxAbs);
     atomicAdd(&st->count, s.count); atomicAdd(&st->nonFinite, s.nonFinite); atomicAdd(&st->big, s.big);
+    atomicAdd(&st->misround, s.misround);
   }
 }
 

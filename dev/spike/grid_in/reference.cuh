@@ -66,7 +66,7 @@ __global__ void __launch_bounds__(TRI_C) gridReferenceK(const void* pair, bool b
   red[t] = (v - mean) * (v - mean);
   __syncthreads();
   for (int s = C / 2; s; s >>= 1) { if (t < s) red[t] += red[t + s]; __syncthreads(); }
-  xn[t] = (v - mean) / sqrt(red[0] / C + LN_EPS) * lnScale[t] + lnOffset[t];
+  xn[t] = lnAsStored((v - mean) / sqrt(red[0] / C + LN_EPS) * lnScale[t] + lnOffset[t]);
   __syncthreads();
   const bool inWindow = q >= g.wlo && q - g.wlo < g.wRows;
   for (int c = t; c < GI_NQ; c += C) {
@@ -106,6 +106,7 @@ __global__ void gridCompareK(const __half* out, const __half* bias, GridCall g, 
       continue;
     }
     ++s.count;
+    s.misround += v != storedOf(y, 2);
     if (!isfinite(v)) { ++s.nonFinite; continue; }
     const double d = v - y, f = storedOf(y, 2) - y;
     s.se += d * d; s.sr += y * y; s.sf += f * f;
@@ -117,12 +118,14 @@ __global__ void gridCompareK(const __half* out, const __half* bias, GridCall g, 
       s.se += __shfl_xor(s.se, w); s.sr += __shfl_xor(s.sr, w); s.sf += __shfl_xor(s.sf, w);
       s.maxAbs = fmax(s.maxAbs, __shfl_xor(s.maxAbs, w)); s.refMaxAbs = fmax(s.refMaxAbs, __shfl_xor(s.refMaxAbs, w));
       s.count += __shfl_xor(s.count, w); s.nonFinite += __shfl_xor(s.nonFinite, w); s.big += __shfl_xor(s.big, w);
+      s.misround += __shfl_xor(s.misround, w);
     }
     if ((threadIdx.x & (warpSize - 1)) == 0) {
       TensorStats& gs = st[k];
       atomicAdd(&gs.se, s.se); atomicAdd(&gs.sr, s.sr); atomicAdd(&gs.sf, s.sf);
       atomicMaxPos(&gs.maxAbs, s.maxAbs); atomicMaxPos(&gs.refMaxAbs, s.refMaxAbs);
       atomicAdd(&gs.count, s.count); atomicAdd(&gs.nonFinite, s.nonFinite); atomicAdd(&gs.big, s.big);
+      atomicAdd(&gs.misround, s.misround);
     }
   }
 }

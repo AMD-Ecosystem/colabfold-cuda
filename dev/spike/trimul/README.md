@@ -54,6 +54,10 @@ Options: `--pair=bf16|f32`, `--scales=typical|wide`, `--case=random|constant`, `
 `--seed=S`, `--check-rows=K` (rows against fp64; 0 is all, default 65536), `--warmup=3 --iters=10 --repeats=3`,
 `--no-time`. At 4967 tokens the pair is 6.3 GB in bf16 and the harness holds three sets of outputs (19 GB each).
 
+`--ref=ln16` rounds the reference's LayerNorm output to f16, as the kernels do, so that the comparison sees the
+projection's arithmetic (its accumulation and the output's rounding) rather than the LayerNorm's f16 rounding; each
+output then also reports how many of its elements are not the reference rounded once.
+
 ## Correctness
 
 Before anything is timed, `bench` runs the baseline once and the chosen implementation twice (outputs prefilled with
@@ -110,3 +114,13 @@ One MI355X, ROCm from TheRock 10.1.0, `bench` defaults, typical random inputs, b
 | 4967 | 24,681,024 | 89.30 | 89.13-89.60 | 45.3 |
 
 rocprofv3 on cf-af3 gives 5.453 ms and 89.98 ms per call at the same sizes (416 calls a fold).
+
+## The matrix cores' accumulation
+
+`mfma_acc.cu` measures how an f16 MFMA (`v_mfma_f32_16x16x32_f16` and `v_mfma_f32_16x16x16_f16`) adds its products and
+its C operand, on known inputs and on random ones, against the exact sum rounded once, and compares a K = 128 dot
+product accumulated through C with one whose MFMAs start from zero and are added in f32:
+
+```bash
+hipcc -O3 --offload-arch=gfx950 dev/spike/trimul/mfma_acc.cu -o mfma_acc && ./mfma_acc
+```

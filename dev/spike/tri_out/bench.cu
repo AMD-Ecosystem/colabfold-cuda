@@ -43,7 +43,7 @@ struct Options {
   long checkRows = 1 << 16;
   std::string impl = "baseline", inputs, scales = "typical", inputCase = "random", pair;
   uint64_t seed = 1;
-  bool time = true, sweep = false, padtest = false, noBaseline = false;
+  bool time = true, sweep = false, padtest = false, noBaseline = false, refLn16 = false;
 };
 static void usage() {
   fprintf(stderr,
@@ -73,6 +73,11 @@ static Options parse(int argc, char** argv) {
     else if (const char* v = val("--warmup")) o.warmup = atoi(v);
     else if (const char* v = val("--iters")) o.iters = atoi(v);
     else if (const char* v = val("--repeats")) o.repeats = atoi(v);
+    else if (!strcmp(s, "--ref=ln16")) {   // (see REF_LN16 in ../trimul/reference.cuh)
+      setRefLn16K<<<1, 1>>>(true);
+      HK(hipDeviceSynchronize());
+      o.refLn16 = true;
+    }
     else if (!strcmp(s, "--no-time")) o.time = false;
     else if (!strcmp(s, "--no-baseline")) o.noBaseline = true;
     else if (!strcmp(s, "--sweep")) o.sweep = true;
@@ -209,7 +214,7 @@ static PairStats pairStats(const void* a, const void* b, const Problem& p) {
 
 struct ErrStats {
   double relRms = 0, floorRelRms = 0, maxAbs = 0, refMaxAbs = 0;
-  unsigned long long nonFinite = 0, count = 0, big = 0;
+  unsigned long long nonFinite = 0, count = 0, big = 0, misround = 0;
 };
 static std::vector<size_t> checkedPairs(size_t pairs, long k) {
   std::vector<size_t> r;
@@ -258,7 +263,7 @@ static ErrStats compareTo(const RefSet& r, const void* out, const Problem& p) {
   ErrStats e;
   e.relRms = h.sr > 0 ? std::sqrt(h.se / h.sr) : (h.se > 0 ? INFINITY : 0);
   e.floorRelRms = h.sr > 0 ? std::sqrt(h.sf / h.sr) : 0;
-  e.maxAbs = h.maxAbs; e.refMaxAbs = h.refMaxAbs; e.nonFinite = h.nonFinite; e.count = h.count; e.big = h.big;
+  e.maxAbs = h.maxAbs; e.refMaxAbs = h.refMaxAbs; e.nonFinite = h.nonFinite; e.count = h.count; e.big = h.big; e.misround = h.misround;
   return e;
 }
 
@@ -302,6 +307,8 @@ static void printCheck(const Options& o, const Problem& p, const CheckResult& c)
   printf("  %s vs baseline, all pairs: update relRMS %.3e (bar %.3e), %llu of %zu differ, non-finite %llu, slack written "
          "%llu; repeat run identical: %s\n", o.impl.c_str(), c.vsBaseRelRms, c.vsBaseBar, c.vsBase.bitsDiffer, p.count,
          c.vsBase.nonFinite, c.vsBase.touched, c.deterministic ? "yes" : "NO");
+  printf("  outputs not x + the reference rounded once%s: baseline %llu, %s %llu of %llu\n", o.refLn16 ? " (--ref=ln16)" : "",
+         c.base.misround, o.impl.c_str(), c.mine.misround, c.mine.count);
   printf("CHECK %s: update relRMS vs fp64 %.3e <= %.3e (max of %.2g x baseline %.3e, %.1f x floor %.3e); headroom %.2fx; "
          "error / baseline error %.6f\n",
          c.ok ? "PASS" : "FAIL", c.mine.relRms, c.bar, p.real ? TOL_VS_BASELINE_ERR : TOL_VS_BASELINE_ERR_GEN,

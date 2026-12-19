@@ -21,6 +21,11 @@
   } while (0)
 
 constexpr double LN_EPS = 1e-5;   // cf-af3's LayerNorm (fusedtriangle.cuh, lnRowsToShared)
+// --ref=ln16: the references round the LayerNorm's output to f16, as the kernels do, so that what they measure is the
+// projection's arithmetic (its accumulation and the output's rounding) rather than the LayerNorm's f16 rounding
+__device__ bool REF_LN16 = false;
+__global__ void setRefLn16K(bool on) { REF_LN16 = on; }
+__device__ inline double lnAsStored(double v) { return REF_LN16 ? (double)__half2float(__float2half((float)v)) : v; }
 constexpr int TRI_C = 128;
 
 // The generated inputs: pair[r][c] = mean[c] + spread[c] * N(0, 1) * xScale, with a few outlier channels times
@@ -137,7 +142,7 @@ __global__ void __launch_bounds__(TRI_C) referenceK(const void* pair, bool bf16,
   red[t] = (v - mean) * (v - mean);
   __syncthreads();
   for (int s = C / 2; s; s >>= 1) { if (t < s) red[t] += red[t + s]; __syncthreads(); }
-  xn[t] = (v - mean) / sqrt(red[0] / C + LN_EPS) * lnScale[t] + lnOffset[t];
+  xn[t] = lnAsStored((v - mean) / sqrt(red[0] / C + LN_EPS) * lnScale[t] + lnOffset[t]);
   __syncthreads();
   double pa = 0, pb = 0, ga = 0, gb = 0, g2 = 0;
   for (int k = 0; k < C; ++k) {
@@ -157,7 +162,7 @@ __global__ void __launch_bounds__(TRI_C) referenceK(const void* pair, bool bf16,
 // reference rounded to the storage type (the floor no implementation can beat)
 struct TensorStats {
   double se, sr, sf, maxAbs, refMaxAbs;
-  unsigned long long nonFinite, count, maskedNonZero, big;
+  unsigned long long nonFinite, count, maskedNonZero, big, misround;   // misround: not the reference rounded once
 };
 struct Outputs {
   const __hip_bfloat16 *a, *b;
@@ -196,6 +201,7 @@ __global__ void compareK(Outputs o, const double* ref, const size_t* rows, size_
       continue;
     }
     ++s.count;
+    s.misround += v != storedOf(y, k);
     if (k < 2 && mask && mask[(size_t)i * n + j] == 0.f && v != 0) ++s.maskedNonZero;
     if (!isfinite(v)) { ++s.nonFinite; continue; }
     const double d = v - y, f = storedOf(y, k) - y;
@@ -208,14 +214,14 @@ __global__ void compareK(Outputs o, const double* ref, const size_t* rows, size_
       s.se += __shfl_xor(s.se, w); s.sr += __shfl_xor(s.sr, w); s.sf += __shfl_xor(s.sf, w);
       s.maxAbs = fmax(s.maxAbs, __shfl_xor(s.maxAbs, w)); s.refMaxAbs = fmax(s.refMaxAbs, __shfl_xor(s.refMaxAbs, w));
       s.count += __shfl_xor(s.count, w); s.nonFinite += __shfl_xor(s.nonFinite, w);
-      s.maskedNonZero += __shfl_xor(s.maskedNonZero, w); s.big += __shfl_xor(s.big, w);
+      s.maskedNonZero += __shfl_xor(s.maskedNonZero, w); s.big += __shfl_xor(s.big, w); s.misround += __shfl_xor(s.misround, w);
     }
     if ((threadIdx.x & (warpSize - 1)) == 0) {
       TensorStats& g = st[k];
       atomicAdd(&g.se, s.se); atomicAdd(&g.sr, s.sr); atomicAdd(&g.sf, s.sf);
       atomicMaxPos(&g.maxAbs, s.maxAbs); atomicMaxPos(&g.refMaxAbs, s.refMaxAbs);
       atomicAdd(&g.count, s.count); atomicAdd(&g.nonFinite, s.nonFinite);
-      atomicAdd(&g.maskedNonZero, s.maskedNonZero); atomicAdd(&g.big, s.big);
+      atomicAdd(&g.maskedNonZero, s.maskedNonZero); atomicAdd(&g.big, s.big); atomicAdd(&g.misround, s.misround);
     }
   }
 }

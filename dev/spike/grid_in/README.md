@@ -54,6 +54,10 @@ Options: `--pair=bf16|f32`, `--scales=typical|wide`, `--heads=H` (1 to 16, defau
 `--qb=0|1` (default 1), `--chunk=TOKENS` (default cf-af3's), `--seed=S`, `--check-rows=K` (0 is all, default 65536),
 `--warmup=2 --iters=5 --repeats=3`, `--no-time`.
 
+`--ref=ln16` rounds the reference's LayerNorm output to f16, as the kernels do, so that the comparison sees the
+projection's arithmetic (its accumulation and the output's rounding) rather than the LayerNorm's f16 rounding; each
+output then also reports how many of its elements are not the reference rounded once.
+
 ## Correctness
 
 `bench` checks two calls: the first of a direction (the bias of every row, and `out` for the window) and the last chunk

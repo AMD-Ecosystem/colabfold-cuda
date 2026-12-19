@@ -46,7 +46,7 @@ struct Options {
   long checkRows = 1 << 16;    // 0: every row
   std::string impl = "baseline", inputs, scales = "typical", inputCase = "random", pair, mask = "none";
   uint64_t seed = 1;
-  bool time = true, sweep = false, padtest = false, noBaseline = false;
+  bool time = true, sweep = false, padtest = false, noBaseline = false, refLn16 = false;
 };
 static void usage() {
   fprintf(stderr,
@@ -77,6 +77,11 @@ static Options parse(int argc, char** argv) {
     else if (const char* v = val("--warmup")) o.warmup = atoi(v);
     else if (const char* v = val("--iters")) o.iters = atoi(v);
     else if (const char* v = val("--repeats")) o.repeats = atoi(v);
+    else if (!strcmp(s, "--ref=ln16")) {   // (see REF_LN16 in ../trimul/reference.cuh)
+      setRefLn16K<<<1, 1>>>(true);
+      HK(hipDeviceSynchronize());
+      o.refLn16 = true;
+    }
     else if (!strcmp(s, "--no-time")) o.time = false;
     else if (!strcmp(s, "--no-baseline")) o.noBaseline = true;
     else if (!strcmp(s, "--sweep")) o.sweep = true;
@@ -256,7 +261,7 @@ static RefSet reference(const Problem& p, long k) {
 static void freeRef(RefSet& r) { HK(hipFree(r.dRows)); HK(hipFree(r.dRef)); }
 struct ErrStats {
   double relRms = 0, floorRelRms = 0, maxAbs = 0, refMaxAbs = 0;
-  unsigned long long nonFinite = 0, count = 0, maskedNonZero = 0, big = 0;
+  unsigned long long nonFinite = 0, count = 0, maskedNonZero = 0, big = 0, misround = 0;
 };
 static void compareTo(const RefSet& r, const OutBufs& o, const Problem& p, ErrStats (&out)[3]) {
   TensorStats* d;
@@ -280,7 +285,7 @@ static void compareTo(const RefSet& r, const OutBufs& o, const Problem& p, ErrSt
     e.relRms = h[k].sr > 0 ? std::sqrt(h[k].se / h[k].sr) : (h[k].se > 0 ? INFINITY : 0);
     e.floorRelRms = h[k].sr > 0 ? std::sqrt(h[k].sf / h[k].sr) : 0;
     e.maxAbs = h[k].maxAbs; e.refMaxAbs = h[k].refMaxAbs; e.nonFinite = h[k].nonFinite; e.count = h[k].count;
-    e.maskedNonZero = h[k].maskedNonZero; e.big = h[k].big;
+    e.maskedNonZero = h[k].maskedNonZero; e.big = h[k].big; e.misround = h[k].misround;
   }
   HK(hipFree(d)); HK(hipFree(bar));
 }
@@ -333,6 +338,11 @@ static void printCheck(const Options& o, const Problem& p, const CheckResult& c)
            o.impl.c_str(), m.relRms, m.refMaxAbs > 0 ? m.maxAbs / m.refMaxAbs : 0.0, m.nonFinite, m.maskedNonZero, m.big,
            c.vsBaseRelRms[t], c.vsBase.bitsDiffer[t], c.vsBase.nonFinite[t]);
   }
+  for (int t = 0; t < 3; ++t)
+    printf("  %-2s elements not the reference rounded once%s: baseline %llu, %s %llu of %llu; relRMS baseline %.6e, %s "
+           "%.6e (ratio %.6f)\n", TENSOR[t], o.refLn16 ? " (--ref=ln16)" : "", c.base[t].misround, o.impl.c_str(),
+           c.mine[t].misround, c.mine[t].count, c.base[t].relRms, o.impl.c_str(), c.mine[t].relRms,
+           c.base[t].relRms > 0 ? c.mine[t].relRms / c.base[t].relRms : 0.0);
   printf("  baseline: non-finite in real rows a %llu b %llu t2 %llu, masked-nonzero a %llu b %llu, padding nonzero %llu\n",
          c.baseSelf.nonFinite[0], c.baseSelf.nonFinite[1], c.baseSelf.nonFinite[2], c.base[0].maskedNonZero,
          c.base[1].maskedNonZero, c.baseSelf.padNonZero);
