@@ -612,6 +612,7 @@ inline LF_TLS bool TIGHT_STACK = false;          // the template stack on a trun
 constexpr size_t CHUNK = (size_t)64 << 20;   // elements in a chunk tensor
 constexpr size_t NEVER_WHOLE = ~(size_t)0;     // (transition's rowsMost: always in chunks)
 #include "fusedtriangle.cuh"
+#include "trimul_mfma.cuh"
 #include "fused256.cuh"
 template <class T, class PT = float>
 __global__ void __launch_bounds__(256, 6)
@@ -1899,13 +1900,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // gateBias ? gateBias - 3 * C : nullptr, r0 * n, r0 * n + prs, C, 4 * Wd)` before each gridIn128 is the arm)
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
         // (an MI350-series GPU: the input and output projections on the matrix cores' own layouts, trimul_mfma.cuh, in
-        // their form: C 128, heads x head width 128, at most 16 heads, no e4m3 outputs)
+        // their form: C 128, heads x head width 128, at most 16 heads, no e4m3 outputs; the input projection only where
+        // the attention has no mask, see gridInRun)
         const bool mfmaIn = mfmatri::gridInReady() && !kv8 && C == 128 && Wd == 128 && heads <= 16;
         const bool mfmaOut = mfmatri::gridOutReady() && C == 128 && Wd == 128;
         auto gridIn = [&](size_t q0, size_t rowsIn, const half* wbIn, half* biasIn, bool swap, size_t wlo, size_t whi) {
-          if (mfmaIn && mfmatri::gridInRun(pair, PAIR16, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg),
-                                           gateBias ? gateBias - 3 * C : nullptr, qkvgOut, n, q0, rowsIn, tr, wbIn, biasIn,
-                                           heads, stride, swap, wlo, whi))
+          if (mfmaIn && mfmatri::gridInRun(pair, PAIR16, MASK_ALL_ONES ? nullptr : mask, W(pre + ".actNormScale"),
+                                           W(pre + ".actNormOffset"), Wh(qkvg), gateBias, qkvgOut, n, q0, rowsIn, tr, wbIn,
+                                           biasIn, heads, stride, swap, wlo, whi))
             return;
           gridIn128(pair, pre, qkvg, qkvgOut, n, q0, rowsIn, tr, wbIn, biasIn, biasIn ? heads : 0, biasIn ? stride : 0, swap,
                     kv8, gateBias, false, nullptr, wlo, whi);

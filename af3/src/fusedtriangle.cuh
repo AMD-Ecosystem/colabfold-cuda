@@ -16,7 +16,6 @@
 inline bool smallSetsCard() { return ccOf() == 80; }
 #include "flash.cuh"
 #include <cuda_bf16.h>
-#include "trimul_mfma.cuh"
 
 // LayerNorm of a block's R rows into shared memory as f16, a warp a row and several rows' loads in
 // flight per warp (one at a time left the loads latency-bound). rowOf(r) is row r's index in x,

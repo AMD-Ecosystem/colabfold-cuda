@@ -411,7 +411,7 @@ __global__ void __launch_bounds__(THREADS) gridInK(const PT* __restrict__ pair, 
 #pragma unroll
     for (int t = 0; t < 4; ++t) {
       const int c = 64 * wave + 16 * t + 4 * g;
-      if (go.qb && c >= 3 * C) load4f(qbv[t], go.qb + c - 3 * C);
+      if (go.qb && c >= 3 * C) load4f(qbv[t], go.qb + (c - 3 * C));
     }
   }
   LnParams ln;
@@ -647,19 +647,22 @@ inline bool triInRun(const float* pair, bool pairBf16, const float* mask, const 
 #endif
   return true;
 }
-// gridInRaw's AF3 form (C 128, q/k/v/gate 4C wide, f16 out, no e4m3 outputs) on the matrix cores; qb as gridInRaw takes
-// it (the gate's bias offset by -3C, or null); false where it does not apply
-inline bool gridInRun(const float* pair, bool pairBf16, const float* lnScale, const float* lnOffset, const half* wq,
-                      const float* qb, half* out, int n, size_t q0, size_t rows, bool tr, const half* wb, half* bias,
-                      int heads, int stride, bool swap, size_t wlo, size_t whi) {
-  if (n <= 0 || (size_t)n * n + ROWS > INT_MAX || q0 + rows > (size_t)n * n || (bias && (!wb || heads < 1 || heads > GRID_NB)))
+// gridInRaw's AF3 form (C 128, q/k/v/gate 4C wide, f16 out, no e4m3 outputs) on the matrix cores; gateBias the gate's
+// bias ([C], or null); false where it does not apply. An attention with a pair mask (mask non-null) is declined: a masked
+// pair's row is projected like any other, and the masked attention still reads its k and v, so a non-finite value there
+// would reach real queries; the caller's kernel keeps that case as it was.
+inline bool gridInRun(const float* pair, bool pairBf16, const float* mask, const float* lnScale, const float* lnOffset,
+                      const half* wq, const float* gateBias, half* out, int n, size_t q0, size_t rows, bool tr,
+                      const half* wb, half* bias, int heads, int stride, bool swap, size_t wlo, size_t whi) {
+  if (mask || n <= 0 || (size_t)n * n + ROWS > INT_MAX || q0 + rows > (size_t)n * n ||
+      (bias && (!wb || heads < 1 || heads > GRID_NB)))
     return false;
   if (rows == 0) return true;
   const size_t wEnd = std::min(whi, rows);
   if (wlo > wEnd) return false;
   const _Float16* packed = packedWeights<GRID_IN>(wq, bias ? wb : wq);
   const GridRows rm{n, (unsigned)q0, (unsigned)rows, tr};
-  const GridOut go{reinterpret_cast<_Float16*>(out), qb ? qb + 3 * C : nullptr, (unsigned)wlo, (unsigned)(wEnd - wlo),
+  const GridOut go{reinterpret_cast<_Float16*>(out), gateBias, (unsigned)wlo, (unsigned)(wEnd - wlo),
                    reinterpret_cast<_Float16*>(bias), heads, stride, swap};
   const unsigned tiles = bias ? (unsigned)((rows + ROWS - 1) / ROWS)
                               : (unsigned)((wEnd + ROWS - 1) / ROWS - wlo / ROWS);
