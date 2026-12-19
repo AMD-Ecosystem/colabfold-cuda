@@ -1,15 +1,18 @@
-// Two LayerNorm-then-project kernels of the pair stack at C = 128 on CDNA's matrix cores in their own operand layouts,
-// where elsewhere they run on the mma.sync fragment layouts (mfma.cuh), whose gathers cost most of their time:
+// Three LayerNorm-then-project kernels of the pair stack at C = 128 on CDNA's matrix cores in their own operand
+// layouts, where elsewhere they run on the mma.sync fragment layouts (mfma.cuh), whose gathers cost most of their time:
 //   triInK, the triangle multiplication's input stage (fusedtriangle.cuh's triInK contract): a, b = projection *
 //     sigmoid(gate) * mask, written channel-major over the padded plane, and the gating linear t2 row-major;
 //   gridInK, the triangle attention's input projection (gridInK's contract there, its AF3 form): q, k, v and the gate,
-//     row-major, for a window of the call's rows, and with `bias` the pair bias of every row in the attention's layout.
+//     row-major, for a window of the call's rows, and with `bias` the pair bias of every row in the attention's layout;
+//   triOutK, the triangle multiplication's output stage (triOutPK's contract): pair += (LN(prod) Wout) * sigmoid(t2),
+//     described where it is defined.
 //
-// The weights stay in registers. A workgroup is eight wavefronts, each owning four 16-column tiles of the output and
-// one more tile (5 tiles x 4 k-blocks of 32 = 80 VGPRs a lane):
+// The weights stay in registers. A workgroup is eight wavefronts, each owning up to five 16-column tiles of the
+// output (5 tiles x 4 k-blocks of 32 = 80 VGPRs a lane):
 //   triInK:  wavefront w has a and b's channels 16w .. 16w + 15 (the projection's a and b columns, then their gates'),
 //            and t2's columns 16w .. 16w + 15;
-//   gridInK: wavefront w has q/k/v/gate columns 64w .. 64w + 63, and every wavefront the 16-column bias projection.
+//   gridInK: wavefront w has q/k/v/gate columns 64w .. 64w + 63, and every wavefront the 16-column bias projection;
+//   triOutK: wavefront w has output channels 16w .. 16w + 15.
 // The workgroup is persistent: it loads its weights once, then takes tiles of ROWS rows. For each tile all 512 threads
 // LayerNorm the rows into LDS (f16, rows padded to 272 bytes so that the MFMA operand reads are conflict-free); then
 // every wavefront multiplies each 16-row block by its tiles. The next tile's rows are loaded into registers while the
@@ -85,22 +88,22 @@ __device__ __forceinline__ float4v mma(half8v a, half8v b, float4v c) {
 // p of the tile], s = 0 .. 7. Where that comes from, as an index into the first weight followed by the second:
 //   triInK:  Wpg ([C][4C]) then Wg ([C][C]); tiles 0, 1 the projection's a and b columns of channel 16w + p, 2, 3 their
 //            gates', 4 Wg's column 16w + p;
-//   gridInK: Wq ([C][4C]) then Wb ([C][16]); tiles 0-3 Wq's column 64w + 16t + p, 4 Wb's column p.
-__host__ __device__ inline size_t triInSource(int w, int t, int k, int p) {
+//   gridInK: Wq ([C][4C]) then Wb ([C][16]); tiles 0-3 Wq's column 64w + 16t + p, 4 Wb's column p;
+//   triOutK: Wout ([C][C]); tile 0 its column 16w + p (the others unused).
+enum Kind { TRI_IN, GRID_IN, TRI_OUT };
+__host__ __device__ inline size_t fragSource(Kind kind, int w, int t, int k, int p) {
+  if (kind == TRI_OUT) return (size_t)k * C + 16 * w + p;
+  if (kind == GRID_IN) return t == 4 ? (size_t)4 * C * C + (size_t)k * GRID_NB + p : (size_t)k * GRID_NQ + 64 * w + 16 * t + p;
   const int ch = 16 * w + p;
   if (t == 4) return (size_t)4 * C * C + (size_t)k * C + ch;
   return (size_t)k * 4 * C + (t >> 1) * 2 * C + 2 * ch + (t & 1);
 }
-__host__ __device__ inline size_t gridInSource(int w, int t, int k, int p) {
-  if (t == 4) return (size_t)4 * C * C + (size_t)k * GRID_NB + p;
-  return (size_t)k * GRID_NQ + 64 * w + 16 * t + p;
-}
-template <bool GRID>
+template <Kind KIND>
 __global__ void packWeightsK(const _Float16* __restrict__ w0, const _Float16* __restrict__ w1, _Float16* __restrict__ packed) {
   for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < PACKED_HALVES; e += gridDim.x * blockDim.x) {
     const int s = e % 8, lane = e / 8 % WAVE, f = e / FRAG_HALVES, kb = f % KB, t = f / KB % TILES, w = f / KB / TILES;
     const int k = 32 * kb + 8 * (lane >> 4) + s, p = lane & 15;
-    const size_t src = GRID ? gridInSource(w, t, k, p) : triInSource(w, t, k, p);
+    const size_t src = fragSource(KIND, w, t, k, p);
     packed[e] = src < (size_t)4 * C * C ? w0[src] : w1[src - (size_t)4 * C * C];
   }
 }
@@ -394,8 +397,115 @@ __global__ void __launch_bounds__(THREADS) gridInK(const PT* __restrict__ pair, 
   }
 }
 
+// triOutK: pair += (LN(prod) Wout) * sigmoid(t2) over the padded plane's real pairs, prod channel-major [C][np^2] bf16,
+// t2 row-major f16, the pair bf16 or f32. Wavefront w holds Wout's columns 16w .. 16w + 15 (16 VGPRs). A tile's
+// product is read a channel's 64 rows (128 bytes) at a time and turned to rows through LDS as f32 (rows of 129 words:
+// the writes, 16 channels x 4 row groups a wavefront, and the LayerNorm's reads both spread over the banks), then
+// LayerNorm'd into the operand rows as triInK's are. The output is D^T = W^T X^T: lane (p, g) has the four channels
+// 16w + 4g .. of row p, so the gate, the pair and the store are 8 bytes a lane (16 for an f32 pair).
+constexpr int LDR = C + 1;              // a product row in LDS, f32 words
+constexpr int OUT_ROWS = 64;            // rows a tile: the plane is whole tiles of 64
+static_assert(OUT_ROWS == LN_ROWS && OUT_ROWS == 16 * (THREADS / C), "a thread loads 16 rows of one channel");
+
+template <class PT>
+struct Pair4;
+template <>
+struct Pair4<__hip_bfloat16> {
+  uint2 bits = {};
+  __device__ void load(const void* p) { bits = *reinterpret_cast<const uint2*>(p); }
+  __device__ float at(int i) const {
+    const uint32_t w = (&bits.x)[i >> 1];
+    return __uint_as_float(i & 1 ? w & 0xffff0000u : w << 16);
+  }
+  __device__ static void store(void* p, const float (&v)[4]) {
+    *reinterpret_cast<uint2*>(p) = make_uint2(packBf16(v[0], v[1]), packBf16(v[2], v[3]));
+  }
+};
+template <>
+struct Pair4<float> {
+  float4 v = {};
+  __device__ void load(const void* p) { v = *reinterpret_cast<const float4*>(p); }
+  __device__ float at(int i) const { return (&v.x)[i]; }
+  __device__ static void store(void* p, const float (&o)[4]) { *reinterpret_cast<float4*>(p) = make_float4(o[0], o[1], o[2], o[3]); }
+};
+
+template <class PT>
+__global__ void __launch_bounds__(THREADS) triOutK(const __hip_bfloat16* __restrict__ prod, const _Float16* __restrict__ t2,
+    Plane pl, const float* __restrict__ cnScale, const float* __restrict__ cnOffset, const _Float16* __restrict__ packed,
+    PT* __restrict__ pair) {
+  __shared__ float raw[OUT_ROWS * LDR];
+  __shared__ _Float16 xs[OUT_ROWS * LDX];
+  const int lane = threadIdx.x & (WAVE - 1), wave = threadIdx.x / WAVE, p = lane & 15, g = lane >> 4;
+  const size_t cs = (size_t)pl.np * pl.np;
+  const unsigned tiles = (unsigned)(cs / OUT_ROWS);
+  half8v w[KB];
+#pragma unroll
+  for (int kb = 0; kb < KB; ++kb)
+    w[kb] = *reinterpret_cast<const half8v*>(packed + (wave * TILES * KB + kb) * FRAG_HALVES + lane * 8);
+  LnParams ln;
+  ln.load(cnScale, cnOffset);
+  // this thread's share of a tile's product: channel ch, rows r16 .. r16 + 15
+  const int ch = threadIdx.x / 4, r16 = 16 * (threadIdx.x % 4);
+  const __hip_bfloat16* src = prod + (size_t)ch * cs + r16;
+  Slice16<__hip_bfloat16> next;
+  unsigned tile = blockIdx.x;
+  if (tile < tiles) next.load(src + (size_t)tile * OUT_ROWS);
+  for (; tile < tiles; tile += gridDim.x) {
+    const unsigned q0 = tile * OUT_ROWS;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) raw[(r16 + i) * LDR + ch] = next.at(i);
+    if (tile + gridDim.x < tiles) next.load(src + (size_t)(tile + gridDim.x) * OUT_ROWS);
+    __syncthreads();
+    {
+      // the centre norm: a thread a row's 16 channels, as TileRows::normalize
+      const int row = threadIdx.x / LN_LANES, l = threadIdx.x % LN_LANES;
+      float v[16];
+#pragma unroll
+      for (int i = 0; i < 16; ++i) v[i] = raw[row * LDR + 16 * l + i];
+      const float mean = sumOverRow(pairwiseSum(v)) / C;
+      float d[16];
+#pragma unroll
+      for (int i = 0; i < 16; ++i) d[i] = (v[i] - mean) * (v[i] - mean);
+      const float inv = rsqrtf(sumOverRow(pairwiseSum(d)) / C + 1e-5f);
+      half8v o[2];
+#pragma unroll
+      for (int i = 0; i < 16; ++i) o[i >> 3][i & 7] = (_Float16)((v[i] - mean) * inv * ln.sc[i] + ln.of[i]);
+      half8v* dst = reinterpret_cast<half8v*>(xs + row * LDX + 16 * l);
+      dst[0] = o[0]; dst[1] = o[1];
+    }
+    __syncthreads();
+    // the epilogue's operands first, so the products cover their latency
+    int pr[OUT_ROWS / 16];
+    uint2 gate[OUT_ROWS / 16];
+    Pair4<PT> old[OUT_ROWS / 16];
+#pragma unroll
+    for (int rb = 0; rb < OUT_ROWS / 16; ++rb) {
+      const unsigned q = q0 + 16 * rb + p;
+      pr[rb] = pl.pairOf(q);
+      if (pr[rb] >= 0) {
+        gate[rb] = *reinterpret_cast<const uint2*>(t2 + (size_t)q * C + 16 * wave + 4 * g);
+        old[rb].load(pair + (size_t)pr[rb] * C + 16 * wave + 4 * g);
+      }
+    }
+#pragma unroll
+    for (int rb = 0; rb < OUT_ROWS / 16; ++rb) {
+      half8v x[KB];
+      blockOperands(xs, rb, x);
+      float4v acc = {};
+#pragma unroll
+      for (int kb = 0; kb < KB; ++kb) acc = mma(w[kb], x[kb], acc);
+      if (pr[rb] < 0) continue;
+      const half4v gt = *reinterpret_cast<const half4v*>(&gate[rb]);
+      float o[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) o[i] = old[rb].at(i) + acc[i] * sigmoid((float)gt[i]);
+      Pair4<PT>::store(pair + (size_t)pr[rb] * C + 16 * wave + 4 * g, o);
+    }
+  }
+}
+
 // A weight pair packed for one of the kernels, made once a pair and kept (5 C^2 halves, 160 KiB)
-template <bool GRID>
+template <Kind KIND>
 inline const _Float16* packedWeights(const half* w0, const half* w1) {
   static LF_TLS std::map<std::pair<const half*, const half*>, _Float16*> packs;
   static LF_TLS bool hooked = false;
@@ -406,7 +516,7 @@ inline const _Float16* packedWeights(const half* w0, const half* w1) {
   auto it = packs.find({w0, w1});
   if (it != packs.end()) return it->second;
   _Float16* out = reinterpret_cast<_Float16*>(poolAllocT<half>(PACKED_HALVES));
-  packWeightsK<GRID><<<(PACKED_HALVES + 255) / 256, 256, 0, STREAM>>>(reinterpret_cast<const _Float16*>(w0),
+  packWeightsK<KIND><<<(PACKED_HALVES + 255) / 256, 256, 0, STREAM>>>(reinterpret_cast<const _Float16*>(w0),
                                                                       reinterpret_cast<const _Float16*>(w1), out);
   return packs[{w0, w1}] = out;
 }
@@ -437,7 +547,7 @@ inline bool triInRun(const float* pair, bool pairBf16, const float* mask, const 
                      const half* wpg, const half* wg, __hip_bfloat16* a, __hip_bfloat16* b, half* t2, int n, int np,
                      size_t cs) {
   if (n <= 0 || np % 8 || np < n || cs != (size_t)np * np || cs + ROWS > INT_MAX) return false;
-  const _Float16* packed = packedWeights<false>(wpg, wg);
+  const _Float16* packed = packedWeights<TRI_IN>(wpg, wg);
   const Plane pl{n, np};
   const unsigned tiles = (unsigned)((cs + ROWS - 1) / ROWS);
 #ifdef MFMATRI_LAUNCH
@@ -461,7 +571,7 @@ inline bool gridInRun(const float* pair, bool pairBf16, const float* lnScale, co
   if (rows == 0) return true;
   const size_t wEnd = std::min(whi, rows);
   if (wlo > wEnd) return false;
-  const _Float16* packed = packedWeights<true>(wq, bias ? wb : wq);
+  const _Float16* packed = packedWeights<GRID_IN>(wq, bias ? wb : wq);
   const GridRows rm{n, (unsigned)q0, (unsigned)rows, tr};
   const GridOut go{reinterpret_cast<_Float16*>(out), qb ? qb + 3 * C : nullptr, (unsigned)wlo, (unsigned)(wEnd - wlo),
                    reinterpret_cast<_Float16*>(bias), heads, stride, swap};
@@ -479,10 +589,30 @@ inline bool gridInRun(const float* pair, bool pairBf16, const float* lnScale, co
 #endif
   return true;
 }
+// triOutRaw's AF3 form (C 128, a bf16 product, no biases) on the matrix cores; false where it does not apply
+inline bool triOutRun(const __hip_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* wout,
+                      const half* t2, float* pair, bool pairBf16, int n, int np, size_t cs) {
+  if (n <= 0 || np % 8 || np < n || cs != (size_t)np * np || cs > INT_MAX) return false;
+  const _Float16* packed = packedWeights<TRI_OUT>(wout, wout);
+  const Plane pl{n, np};
+  const unsigned tiles = (unsigned)(cs / OUT_ROWS);
+#ifdef MFMATRI_LAUNCH
+  static const unsigned slots = residentGroups(triOutK<__hip_bfloat16>);
+  const unsigned grid = std::min(slots, tiles);
+  const _Float16* gate = reinterpret_cast<const _Float16*>(t2);
+  if (pairBf16)
+    triOutK<__hip_bfloat16><<<grid, THREADS, 0, STREAM>>>(prod, gate, pl, cnScale, cnOffset, packed,
+                                                          reinterpret_cast<__hip_bfloat16*>(pair));
+  else
+    triOutK<float><<<grid, THREADS, 0, STREAM>>>(prod, gate, pl, cnScale, cnOffset, packed, pair);
+#endif
+  return true;
+}
 }  // namespace mfmatri
 #else
 namespace mfmatri {     // (NVIDIA GPUs: never taken)
 template <class... A> inline bool triInRun(A&&...) { return false; }
 template <class... A> inline bool gridInRun(A&&...) { return false; }
+template <class... A> inline bool triOutRun(A&&...) { return false; }
 }  // namespace mfmatri
 #endif
