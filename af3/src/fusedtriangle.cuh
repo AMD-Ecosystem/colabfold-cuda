@@ -2108,8 +2108,58 @@ inline void gridOutRaw(const half* gathered, const half* Wout, const float* ob, 
     default: gridOutAt<GO_WARPS, 1, C>(gathered, Wout, ob, pair, n, q0, rows, tr);
   }
 }
+// Development hook for dev/spike/grid_out: CF_DUMP_GRIDOUT=DIR logs every gridOut128 call to stderr and, of the calls
+// that start a grid attention's output (q0 0), writes the inputs of calls CF_DUMP_GRIDOUT_AT and the one after it
+// (counted from 0, default 0) to DIR/call<k>/ - restricted to the top-left m x m pairs, m = min(n, CF_DUMP_GRIDOUT_N)
+// (default 1024): the pair's, and the gathered rows (r, s) with r < min(m, the call's grid rows) and s < m - in the
+// harness's dump format; and exits after the second.
+inline void dumpGridOut(const half* gathered, const half* Wout, const float* ob, const float* pair, int n, size_t q0,
+                        size_t rows, bool tr, const std::string& w) {
+  static const char* dir = getenv("CF_DUMP_GRIDOUT");
+  if (!dir) return;
+  static int call = -1;
+  static const int at = getenv("CF_DUMP_GRIDOUT_AT") ? atoi(getenv("CF_DUMP_GRIDOUT_AT")) : 0;
+  static const int want = getenv("CF_DUMP_GRIDOUT_N") ? atoi(getenv("CF_DUMP_GRIDOUT_N")) : 1024;
+  if (q0 == 0) ++call;
+  fprintf(stderr, "gridOut call %d: %s n %d q0 %zu rows %zu tr %d ob %d pair %s\n", call, w.c_str(), n, q0, rows, tr,
+          ob != nullptr, PAIR16 ? "bf16" : "f32");
+  if (q0 != 0 || call < at || call > at + 1) return;
+  constexpr int C = 128;
+  const int m = std::min(n, want), gr = (int)std::min<size_t>(m, rows / n);
+  CK(cudaStreamSynchronize(STREAM));
+  const std::string out = std::string(dir) + "/call" + std::to_string(call);
+  if (mkdir(out.c_str(), 0755) != 0 && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", out.c_str()); lfExit(1); }
+  auto put = [&](const std::string& name, const void* p, size_t bytes) {
+    FILE* f = fopen((out + "/" + name).c_str(), "wb");
+    if (!f || fwrite(p, 1, bytes, f) != bytes || fclose(f) != 0) { fprintf(stderr, "cannot write %s/%s\n", out.c_str(), name.c_str()); lfExit(1); }
+  };
+  // rows i < count of a [*][n] plane of `width` elements of `es` bytes, columns < m, as count x m x width contiguous
+  auto putRows = [&](const std::string& name, const void* d, int count, size_t width, size_t es) {
+    std::vector<char> h((size_t)count * m * width * es);
+    for (int i = 0; i < count; ++i)
+      CK(cudaMemcpy(h.data() + (size_t)i * m * width * es, (const char*)d + (size_t)i * n * width * es, (size_t)m * width * es,
+                    cudaMemcpyDeviceToHost));
+    put(name, h.data(), h.size());
+  };
+  putRows(PAIR16 ? "pair.bf16" : "pair.f32", pair, m, C, PAIR16 ? 2 : 4);
+  putRows("gathered.f16", gathered, gr, C, 2);
+  std::vector<char> h((size_t)C * C * 2);
+  CK(cudaMemcpy(h.data(), Wout, h.size(), cudaMemcpyDeviceToHost));
+  put("wout.f16", h.data(), h.size());
+  if (ob) {
+    std::vector<float> b(C);
+    CK(cudaMemcpy(b.data(), ob, C * 4, cudaMemcpyDeviceToHost));
+    put("ob.f32", b.data(), C * 4);
+  }
+  const std::string meta = std::to_string(m) + " " + std::to_string(C) + " " + (PAIR16 ? "bf16" : "f32") + " " + std::to_string(n) +
+                           " " + std::to_string(tr) + " " + std::to_string(gr) + " " + std::to_string(rows / n) + "\n";
+  put("meta.txt", meta.data(), meta.size());
+  fprintf(stderr, "dumped gridOut call %d (%d of %d tokens, %d grid rows) to %s\n", call, m, n, gr, out.c_str());
+  if (call == at + 1) { fflush(stdout); fflush(stderr); _exit(0); }
+}
 template <int C = 128>
 inline void gridOut128(const half* gathered, const std::string& w, float* pair, int n, size_t q0, size_t rows, bool tr,
                        const float* ob = nullptr) {
+  if (C == 128) dumpGridOut(gathered, Wh(w), ob, pair, n, q0, rows, tr, w);
   gridOutRaw<C>(gathered, Wh(w), ob, pair, n, q0, rows, tr);
 }
