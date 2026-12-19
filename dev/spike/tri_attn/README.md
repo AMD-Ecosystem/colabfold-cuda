@@ -68,7 +68,8 @@ Run it on one MI355X with nothing else on that GPU. On a Spur (Slurm-like) clust
 `--gres=gpu:mi355x:1`, a short time limit, building inside the job's container with the toolchain on PATH; the build
 takes about a minute and each `bench` run a few seconds to tens of seconds (the fp64 reference dominates at 4967).
 
-Other binaries: `shim_probe` (throughput of the matrix-core layer's pieces, see below), `ablate1`/`ablate2 N ROWS`
+Other binaries: `padtest` (the candidate with the bias padding columns `n..biasStride-1` set to zero, NaN, +Inf, -Inf
+and 65504 at sizes with `n % 8 != 0`; every output must be finite and identical to the zero-padding run), `shim_probe` (throughput of the matrix-core layer's pieces, see below), `ablate1`/`ablate2 N ROWS`
 (timing ablations; wrong results), `asm_stats.py LISTING.s KERNEL` (static instruction mix from `--save-temps`).
 
 ## Correctness

@@ -20,10 +20,12 @@ flags=(-x hip -O3 -std=c++17 "--offload-arch=${arch}" -fgpu-default-stream=per-t
 hipcc "${flags[@]}" -c "${here}/bench.cu" -o "${out}/bench.o"
 hipcc "${flags[@]}" -c "${candidate}" -o "${out}/candidate.o"
 hipcc "--offload-arch=${arch}" "${out}/bench.o" "${out}/candidate.o" -lhipblas -lhipblaslt -ldl -o "${out}/bench"
+hipcc "${flags[@]}" -c "${here}/padtest.cu" -o "${out}/padtest.o"
+hipcc "--offload-arch=${arch}" "${out}/padtest.o" "${out}/candidate.o" -o "${out}/padtest"
 hipcc "${flags[@]}" "${here}/shim_probe.cu" -lhipblas -lhipblaslt -ldl -o "${out}/shim_probe"
 hipcc "${flags[@]}" -fPIC -shared "${here}/pylib.cu" -lhipblas -lhipblaslt -ldl -o "${out}/libtriattn.so"
 for level in 1 2; do
   hipcc "${flags[@]}" -DTRI_SPIKE_ABLATE="${level}" "${here}/ablate.cu" -lhipblas -lhipblaslt -ldl -o "${out}/ablate${level}"
 done
-rm -f "${out}/bench.o" "${out}/candidate.o"
-echo "built ${out}/bench (candidate: ${candidate}), shim_probe, ablate1, ablate2 and libtriattn.so for ${arch}"
+rm -f "${out}/bench.o" "${out}/padtest.o" "${out}/candidate.o"
+echo "built ${out}/bench and padtest (candidate: ${candidate}), shim_probe, ablate1, ablate2 and libtriattn.so for ${arch}"
