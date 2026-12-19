@@ -393,7 +393,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
     // ...and on a card with FP8 tensor instructions (fp8Tensor: a GB10) the gated rows written e4m3 and the second GEMM in
     // FP8 (fp8GemmTN, accumulating into the bf16 pair): half the bytes of the [rows, I] rows both ways - the GEMM and the
     // widening are memory-bound there. W2 is held e4m3 transposed (the TN layout an FP8 GEMM takes) at a per-tensor scale
-    // (448 / max|W2|: its ~0.04 weights would otherwise sit in e4m3's subnormals), undone by alpha; the gated rows unscaled,
+    // (fp8Max() / max|W2|: its ~0.04 weights would otherwise sit in e4m3's subnormals), undone by alpha; the gated rows unscaled,
     // as the triangle's FP8 operands are.
     if (mid && fp8Tensor()) {
       using F8 = __nv_fp8_e4m3;
@@ -406,7 +406,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
         std::vector<float> w2((size_t)I * C);
         CK(cudaMemcpy(w2.data(), F(Tn + "transition2"), w2.size() * 4, cudaMemcpyDeviceToHost));   // [I][C]
         float amax = 0.f; for (float v : w2) amax = std::max(amax, std::fabs(v));
-        const float sc = amax > 0.f ? 448.f / amax : 1.f;
+        const float sc = amax > 0.f ? fp8Max() / amax : 1.f;
         std::vector<F8> t((size_t)C * I);
         for (int i = 0; i < I; ++i) for (int c = 0; c < C; ++c) t[(size_t)c * I + i] = F8(w2[(size_t)i * C + c] * sc);
         F8* d = wpool<F8>(t.size());
@@ -431,7 +431,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
           std::vector<half> w1h((size_t)C * 2 * I);                                  // [C][2I]: the a (gate) half, then b
           CK(cudaMemcpy(w1h.data(), Fh(Tn + "transition1"), w1h.size() * 2, cudaMemcpyDeviceToHost));
           float amax = 0.f; for (half v : w1h) amax = std::max(amax, std::fabs(__half2float(v)));
-          const float sc = amax > 0.f ? 448.f / amax : 1.f;
+          const float sc = amax > 0.f ? fp8Max() / amax : 1.f;
           std::vector<F8> q((size_t)C * 2 * I);
           for (int j = 0; j < I / tf8::NC; ++j)
             for (int h = 0; h < 2; ++h)

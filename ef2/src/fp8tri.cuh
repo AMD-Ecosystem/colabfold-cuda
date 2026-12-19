@@ -29,7 +29,7 @@ inline const W& tiles8(const std::string& Tn, int C) {
   CK(cudaStreamSynchronize(STREAM));
   float mx; memcpy(&mx, &hm, 4);
   int k = 0;
-  if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= 448.f) ++k; while (mx * ldexpf(1.f, k) > 448.f) --k; }
+  if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= fp8Max()) ++k; while (mx * ldexpf(1.f, k) > fp8Max()) --k; }
   W r; r.inv = ldexpf(1.f, -k);
   F8* o = wpool<F8>(n);
   launchTriTiles8(wt, o, C, ldexpf(1.f, k), STREAM);

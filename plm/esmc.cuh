@@ -223,13 +223,14 @@ inline bool towerFp8Possible() {
 #endif
 }
 inline int TOWER_FP8 = -1;                      // -1 undecided, 0 the f16 tower, 1 the e4m3 copy
-// sw[o] = max_i |w(o, i)| / 448, w f16 [in][out] (a column a thread: coalesced across the warp)
-__global__ void towerColAmaxK(const half* __restrict__ w, float* __restrict__ sw, int in, int out) {
+// sw[o] = max_i |w(o, i)| / f8max (e4m3's largest finite value: fp8Max()), w f16 [in][out] (a column a thread: coalesced
+// across the warp)
+__global__ void towerColAmaxK(const half* __restrict__ w, float* __restrict__ sw, int in, int out, float f8max) {
   int o = blockIdx.x * blockDim.x + threadIdx.x;
   if (o >= out) return;
   float m = 0.f;
   for (int i = 0; i < in; ++i) m = fmaxf(m, fabsf(__half2float(w[(size_t)i * out + o])));
-  sw[o] = m > 0.f ? m / 448.f : 1.f;
+  sw[o] = m > 0.f ? m / f8max : 1.f;
 }
 // w8[o][i] = e4m3(w[i][o] / sw[o]), a 32 x 32 tile transposed through shared memory
 __global__ void towerQuantTK(const half* __restrict__ w, const float* __restrict__ sw, __nv_fp8_e4m3* __restrict__ w8,
@@ -246,9 +247,9 @@ __global__ void towerQuantTK(const half* __restrict__ w, const float* __restrict
     if (o < out && i < in) w8[(size_t)o * in + i] = __nv_fp8_e4m3(tile[threadIdx.x][y] / sw[o]);
   }
 }
-// x8[r][:] = e4m3(x[r][:] / sx[r]), sx[r] = max|x[r][:]| / 448: a block a row
+// x8[r][:] = e4m3(x[r][:] / sx[r]), sx[r] = max|x[r][:]| / f8max: a block a row
 __global__ void __launch_bounds__(256) towerQuantXK(const half* __restrict__ x, __nv_fp8_e4m3* __restrict__ x8,
-                                                    float* __restrict__ sx, int in) {
+                                                    float* __restrict__ sx, int in, float f8max) {
   __shared__ float red[8];
   const half* xr = x + (size_t)blockIdx.x * in;
   float m = 0.f;
@@ -259,7 +260,7 @@ __global__ void __launch_bounds__(256) towerQuantXK(const half* __restrict__ x, 
   m = red[0];
   #pragma unroll
   for (int k = 1; k < 8; ++k) m = fmaxf(m, red[k]);
-  const float s = m > 0.f ? m / 448.f : 1.f, inv = 1.f / s;
+  const float s = m > 0.f ? m / f8max : 1.f, inv = 1.f / s;
   if (threadIdx.x == 0) sx[blockIdx.x] = s;
   __nv_fp8_e4m3* yr = x8 + (size_t)blockIdx.x * in;
   for (int i = threadIdx.x; i < in; i += 256) yr[i] = __nv_fp8_e4m3(__half2float(xr[i]) * inv);
@@ -324,7 +325,7 @@ inline TowerW8 towerW8(const std::string& w, int in, int out) {
       expandColumnsInt8K<<<dim3((unsigned)((out + 255) / 256), (unsigned)in), 256, 0, STREAM>>>(r.codes, r.scales32, e, out, g);
       w16 = e;
     } else w16 = Wh(towerKey(w));                        // the f16 mirror, [in, out]
-    towerColAmaxK<<<(unsigned)((out + 255) / 256), 256, 0, STREAM>>>(w16, sw, in, out);
+    towerColAmaxK<<<(unsigned)((out + 255) / 256), 256, 0, STREAM>>>(w16, sw, in, out, fp8Max());
     towerQuantTK<<<dim3((out + 31) / 32, (in + 31) / 32), dim3(32, 8), 0, STREAM>>>(w16, sw, w8, in, out);
   }
   return cache[w] = TowerW8{w8, sw};
@@ -349,7 +350,7 @@ inline void towerGemmFp8(const half* xh, const std::string& w, float* Y, size_t 
   __nv_fp8_e4m3* x8 = scratch<__nv_fp8_e4m3>("esmc.x8", rows * in);
   float* sx = scratch<float>("esmc.x8scale", rows);
   float* D = scratch<float>("esmc.fp8out", rows * out);
-  towerQuantXK<<<(unsigned)rows, 256, 0, STREAM>>>(xh, x8, sx, in);
+  towerQuantXK<<<(unsigned)rows, 256, 0, STREAM>>>(xh, x8, sx, in, fp8Max());
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; size_t ws; };
   static cublasLtHandle_t lt = nullptr;
   if (!lt) CB(cublasLtCreate(&lt));
