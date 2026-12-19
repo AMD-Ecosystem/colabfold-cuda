@@ -86,7 +86,7 @@ struct Attention {
     }
     // Scores are finite for this unmasked kernel. Rescale the whole wave only when necessary:
     // until then weights are at most 2^8, safely representable in half. The first tile always rescales.
-    if (__builtin_amdgcn_ballot_w64(m > maxScore + MAX_DRIFT)) {
+    if (__builtin_amdgcn_ballot_w64(m - maxScore > MAX_DRIFT)) {
       auto r = __builtin_amdgcn_permlane32_swap(__float_as_uint(m), __float_as_uint(m), false, false);
       m = fmaxf(__uint_as_float(r[0]), __uint_as_float(r[1]));
       const float correction = __builtin_amdgcn_exp2f(maxScore - m);
