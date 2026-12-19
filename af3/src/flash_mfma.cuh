@@ -241,16 +241,15 @@ __device__ __forceinline__ void tileScores(const Tile<C>& t, const QueryBlock<C>
 #pragma unroll
     for (int b = 0; b < 2; ++b) {
       const int row = 32 * c + 16 * b + p;   // K of the key 32c + 8 (p >> 2) + 4b + (p & 3)
-      // the shift in the product's units, then the bias (the lane's own eight keys) added in f32 by the scaling FMA
-      const float mq = -qb.m / qkScale;
-      float4v dot = {mq, mq, mq, mq};
+      float4v acc = {-qb.m, -qb.m, -qb.m, -qb.m}, dot = {};
+      acc = mfma16x16x32(select[b], bc, acc);
 #pragma unroll
       for (int kd = 0; kd < C::D / 32; ++kd) dot = mfma16x16x32(load8(&t.k[row][32 * kd + 8 * g]), qb.q[kd], dot);
       if constexpr (C::D % 32 != 0) dot = mfma16x16x16(load4(&t.k[row][C::D - 16 + 4 * g]), qb.qTail, dot);
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const int j = 4 * b + i;
-        s[c][j] = TAIL && 32 * c + 8 * g + j >= keysLeft ? -INFINITY : fmaf(dot[i], qkScale, (float)bc[j]);
+        s[c][j] = TAIL && 32 * c + 8 * g + j >= keysLeft ? -INFINITY : fmaf(dot[i], qkScale, acc[i]);
       }
     }
   }
@@ -262,19 +261,14 @@ template <class C>
 __device__ __forceinline__ void tileAccumulate(const Tile<C>& t, QueryBlock<C>& qb, float (&s)[C::CHUNKS][8],
                                                bool first) {
   const int p = threadIdx.x & 15, g = (threadIdx.x >> 4) & 3;
-  // the lane's own maximum, as a tree (a chain of maxima is a chain of dependent instructions); a query's maximum
-  // over its four lanes is needed only when the shift moves, and some lane of the wavefront exceeding RESCALE_AT is
-  // the same test as some query doing so
-  float m[C::CHUNKS * 8];
+  float mTile = s[0][0];
 #pragma unroll
-  for (int i = 0; i < C::CHUNKS * 8; ++i) m[i] = s[i / 8][i % 8];
+  for (int c = 0; c < C::CHUNKS; ++c) {
 #pragma unroll
-  for (int w = C::CHUNKS * 4; w >= 1; w /= 2) {
-#pragma unroll
-    for (int i = 0; i < w; ++i) m[i] = fmaxf(m[i], m[i + w]);
+    for (int j = 0; j < 8; ++j) mTile = fmaxf(mTile, s[c][j]);
   }
-  if (first || __any(m[0] > RESCALE_AT)) {   // uniform over the wavefront
-    const float mTile = maxAcrossGroups(m[0]);
+  mTile = maxAcrossGroups(mTile);
+  if (first || __any(mTile > RESCALE_AT)) {   // uniform over the wavefront
     const float shift = first ? mTile : fmaxf(mTile, 0.f);
     // nothing is accumulated before the first tile, whose shift may be far below 0 (exp2(-shift) = inf)
     const float alpha = first ? 1.f : __builtin_amdgcn_exp2f(-shift);
@@ -425,6 +419,271 @@ __global__ void __launch_bounds__(C::THREADS) gridK(const _Float16* __restrict__
   }
 }
 
+// ---------------------------------------------------------------- the grid attention, pipelined across key tiles
+// gridPipeK computes what gridK<GridConfig> does (bitwise the same output as its form with the bias added by the
+// scaling FMA), with the work of two key tiles in one loop body: tile t's exponentials, conversions and P V MFMAs
+// beside tile t + 1's score MFMAs and their scaling, which depend on nothing of tile t's softmax. A wavefront then
+// has independent matrix and vector work to interleave, where gridK's order (scores, then softmax, then P V, for one
+// tile at a time) leaves the matrix cores idle while the softmax runs. The shift test for tile t + 1 runs at the end
+// of the body, once its scores are known; the rare rescaling is the loop's only branch.
+//
+// The extra live state is the next tile's scores; the bias is added by the scaling FMA (no selector MFMA, no
+// selector registers), and each wavefront takes one 16-query block (PQB), so it fits three or more wavefronts a SIMD.
+// K and V are loaded a tile apart: tile t + 1's scores read K of t + 1 while P V reads V of t, so in step t K of
+// t + 2 is stored into the buffer K of t left and V of t + 1 into the one V of t - 1 left, under one barrier a step.
+template <class C>
+struct PipeBlock {   // one 16-query block of a wavefront
+  half8v q[C::D / 32];
+  float m = 0.f;     // the shift, as in QueryBlock
+  float4v l = {};
+  float4v o[C::D / 16] = {};
+};
+// One thread's share of the K or the V of a tile on its way from global memory to LDS: (key, d slice) pairs, the slice
+// 8 halves wide, or 4 where that gives every thread exactly one (eight wavefronts: no thread skips a slice, so the
+// loads and stores need no branch)
+template <class C>
+struct Slices {
+  static constexpr int WIDTH = C::KEYS * C::D / 8 >= C::THREADS ? 8 : 4;
+  static constexpr int SLICES = C::KEYS * C::D / WIDTH, PER = SLICES / C::THREADS;
+  static_assert(SLICES % C::THREADS == 0, "a tile's K or V must split evenly");
+  typedef _Float16 vec __attribute__((ext_vector_type(WIDTH)));
+  vec x[PER];
+  __device__ static int slice(int s) { return threadIdx.x + s * C::THREADS; }
+  __device__ static int key(int s) { return slice(s) / (C::D / WIDTH); }
+  __device__ static int d(int s) { return slice(s) % (C::D / WIDTH) * WIDTH; }
+  template <bool GUARD>
+  __device__ void load(const _Float16* tile, int stride, int keysLeft) {
+#pragma unroll
+    for (int s = 0; s < PER; ++s) {
+      const vec zero = {};
+      x[s] = !GUARD || key(s) < keysLeft ? *reinterpret_cast<const vec*>(tile + key(s) * stride + d(s)) : zero;
+    }
+  }
+  __device__ void storeK(Tile<C>& t) const {
+#pragma unroll
+    for (int s = 0; s < PER; ++s) *reinterpret_cast<vec*>(&t.k[kLdsRow(key(s))][d(s)]) = x[s];
+  }
+  __device__ void storeV(Tile<C>& t) const {
+#pragma unroll
+    for (int s = 0; s < PER; ++s) {
+#pragma unroll
+      for (int i = 0; i < WIDTH; ++i) t.vt[d(s) + i][vtColumn<C>(d(s) + i, key(s))] = x[s][i];
+    }
+  }
+};
+
+// One query block's scores of a tile less its shift, log2 units: the product from the shift's start (-m / scale), then
+// scale * product + bias in one FMA a score. TAIL masks keys >= keysLeft (their bias, padding, is never used).
+template <class C, bool TAIL>
+__device__ __forceinline__ void pipeScores(const Tile<C>& t, const PipeBlock<C>& qb, const half8v (&bias)[C::CHUNKS],
+                                           int keysLeft, float qkScale, float invScale, float (&s)[C::CHUNKS][8]) {
+  const int p = threadIdx.x & 15, g = (threadIdx.x >> 4) & 3;
+  const float m0 = -qb.m * invScale;
+#pragma unroll
+  for (int c = 0; c < C::CHUNKS; ++c) {
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+      const int row = 32 * c + 16 * b + p;   // K of the key 32c + 8 (p >> 2) + 4b + (p & 3)
+      float4v dot = {m0, m0, m0, m0};
+#pragma unroll
+      for (int kd = 0; kd < C::D / 32; ++kd) dot = mfma16x16x32(load8(&t.k[row][32 * kd + 8 * g]), qb.q[kd], dot);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int j = 4 * b + i;
+        s[c][j] = TAIL && 32 * c + 8 * g + j >= keysLeft ? -INFINITY : fmaf(dot[i], qkScale, (float)bias[c][j]);
+      }
+    }
+  }
+}
+// the lane's largest score, as a tree
+template <class C>
+__device__ __forceinline__ float laneMax(const float (&s)[C::CHUNKS][8]) {
+  float m[C::CHUNKS * 8];
+#pragma unroll
+  for (int i = 0; i < C::CHUNKS * 8; ++i) m[i] = s[i / 8][i % 8];
+#pragma unroll
+  for (int w = C::CHUNKS * 4; w >= 1; w /= 2) {
+#pragma unroll
+    for (int i = 0; i < w; ++i) m[i] = fmaxf(m[i], m[i + w]);
+  }
+  return m[0];
+}
+template <class C>
+__device__ __forceinline__ void pipeShift(PipeBlock<C>& qb, float (&s)[C::CHUNKS][8], float shift, float alpha) {
+  qb.m += shift;
+  qb.l *= alpha;
+#pragma unroll
+  for (int db = 0; db < C::D / 16; ++db) qb.o[db] *= alpha;
+#pragma unroll
+  for (int c = 0; c < C::CHUNKS; ++c) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) s[c][j] -= shift;
+  }
+}
+// P = exp2(s) in f16, O^T += V^T P^T, L += 1 P^T
+template <class C>
+__device__ __forceinline__ void pipeAccumulate(const Tile<C>& t, PipeBlock<C>& qb, const float (&s)[C::CHUNKS][8]) {
+  const int p = threadIdx.x & 15, g = (threadIdx.x >> 4) & 3;
+  const half8v ones = {1, 1, 1, 1, 1, 1, 1, 1};
+#pragma unroll
+  for (int c = 0; c < C::CHUNKS; ++c) {
+    half8v pt;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) pt[j] = (_Float16)__builtin_amdgcn_exp2f(s[c][j]);
+#pragma unroll
+    for (int db = 0; db < C::D / 16; ++db) {
+      const int d = 16 * db + p;
+      qb.o[db] = mfma16x16x32(load8(&t.vt[d][vtColumn<C>(d, 32 * c + 8 * g)]), pt, qb.o[db]);
+    }
+    qb.l = mfma16x16x32(ones, pt, qb.l);
+  }
+}
+
+template <class C>
+struct Pipe {
+  Tile<C>* tiles;
+  const _Float16* kRow;
+  const _Float16* vRow;
+  const _Float16* biasRows[C::QBLOCKS];
+  int stride, n;
+  float qkScale, invScale;
+  PipeBlock<C> qbs[C::QBLOCKS];
+  Slices<C> kNext, vNext;                 // K of tile t + 2 and V of t + 1 in step t
+  half8v bias[C::QBLOCKS][C::CHUNKS];     // the bias of the tile whose scores come next
+  float s[C::QBLOCKS][C::CHUNKS][8];      // the current tile's scores less the shift
+
+  __device__ int left(int t) const { return n - t * C::KEYS; }
+  template <bool GUARD>
+  __device__ void loadBiasTile(int t) {
+#pragma unroll
+    for (int b = 0; b < C::QBLOCKS; ++b) loadBias<C, GUARD>(biasRows[b] + t * C::KEYS, left(t), bias[b]);
+  }
+  // the shift of tile t's scores s: on the first tile its maximum, later only where some score passes RESCALE_AT
+  __device__ void shift(bool first) {
+#pragma unroll
+    for (int b = 0; b < C::QBLOCKS; ++b) {
+      const float mLane = laneMax<C>(s[b]);
+      if (first) pipeShift<C>(qbs[b], s[b], maxAcrossGroups(mLane), 1.f);
+      else if (__any(mLane > RESCALE_AT)) {   // uniform over the wavefront
+        const float sh = fmaxf(maxAcrossGroups(mLane), 0.f);
+        pipeShift<C>(qbs[b], s[b], sh, __builtin_amdgcn_exp2f(-sh));
+      }
+    }
+  }
+  // Step t: tile t's softmax and P V, tile t + 1's scores (HAS1; TAIL1: t + 1 is the partial last tile), the loads of
+  // K of t + 2 and the bias of t + 2 (HAS2; GUARD2: t + 2 partial), V of t + 1 stored and V of t + 2 loaded
+  template <bool HAS1, bool TAIL1, bool HAS2, bool GUARD2>
+  __device__ void step(int t) {
+    if (HAS2) kNext.template load<GUARD2>(kRow + (size_t)(t + 2) * C::KEYS * stride, stride, left(t + 2));
+    float sN[C::QBLOCKS][C::CHUNKS][8];
+    if (HAS1) {
+#pragma unroll
+      for (int b = 0; b < C::QBLOCKS; ++b)
+        pipeScores<C, TAIL1>(tiles[(t + 1) & 1], qbs[b], bias[b], left(t + 1), qkScale, invScale, sN[b]);
+      if (HAS2) loadBiasTile<GUARD2>(t + 2);
+    }
+#pragma unroll
+    for (int b = 0; b < C::QBLOCKS; ++b) pipeAccumulate<C>(tiles[t & 1], qbs[b], s[b]);
+    if (HAS1) vNext.storeV(tiles[(t + 1) & 1]);
+    if (HAS2) {
+      kNext.storeK(tiles[t & 1]);
+      vNext.template load<GUARD2>(vRow + (size_t)(t + 2) * C::KEYS * stride, stride, left(t + 2));
+    }
+    __syncthreads();
+    if (HAS1) {
+#pragma unroll
+      for (int b = 0; b < C::QBLOCKS; ++b) {
+#pragma unroll
+        for (int c = 0; c < C::CHUNKS; ++c) {
+#pragma unroll
+          for (int j = 0; j < 8; ++j) s[b][c][j] = sN[b][c][j];
+        }
+      }
+      shift(false);
+    }
+  }
+  // the step for tile t, its neighbours' existence and partialness read at run time (the tiles near the end)
+  __device__ void stepAt(int t, int tiles_) {
+    const bool has1 = t + 1 < tiles_, has2 = t + 2 < tiles_;
+    const bool tail1 = has1 && left(t + 1) < C::KEYS, guard2 = has2 && left(t + 2) < C::KEYS;
+    if (!has1) step<false, false, false, false>(t);
+    else if (!has2) tail1 ? step<true, true, false, false>(t) : step<true, false, false, false>(t);
+    else if (tail1) step<true, true, true, true>(t);   // (unreachable: a partial tile is the last)
+    else guard2 ? step<true, false, true, true>(t) : step<true, false, true, false>(t);
+  }
+};
+
+template <class C>
+__global__ void __launch_bounds__(C::THREADS) gridPipeK(const _Float16* __restrict__ qkvg, const _Float16* __restrict__ bias,
+                                                        int biasStride, _Float16* __restrict__ out, int n, int heads,
+                                                        int rows, float qkScale) {
+  constexpr int D = C::D;
+  __shared__ alignas(16) Tile<C> tiles[2];
+  const int W = heads * D, stride = 4 * W, qTiles = (n - 1) / C::QUERIES + 1;
+  const Task task = workgroupTask<C>(blockIdx.x, gridDim.x, rows, qTiles);
+  const int wave = threadIdx.x / WAVE, p = threadIdx.x & 15, g = (threadIdx.x >> 4) & 3;
+  const _Float16* rowBase = qkvg + (size_t)task.row * n * stride + task.h * D;
+
+  Pipe<C> k;
+  k.tiles = tiles; k.kRow = rowBase + W; k.vRow = rowBase + 2 * W; k.stride = stride; k.n = n;
+  k.qkScale = qkScale; k.invScale = 1.f / qkScale;
+  int queries[C::QBLOCKS];
+#pragma unroll
+  for (int b = 0; b < C::QBLOCKS; ++b) {
+    queries[b] = task.qTile * C::QUERIES + (wave * C::QBLOCKS + b) * 16 + p;
+    const int qClamped = min(queries[b], n - 1);   // a query past n computes a copy of the last and is not stored
+#pragma unroll
+    for (int kd = 0; kd < D / 32; ++kd) k.qbs[b].q[kd] = load8(rowBase + (size_t)qClamped * stride + 32 * kd + 8 * g);
+    k.biasRows[b] = bias + ((size_t)task.h * n + qClamped) * biasStride;
+  }
+
+  // prologue: K and V of tile 0 and K of tile 1 in LDS, V of tile 1 in registers, tile 0's scores, the bias of tile 1
+  const int T = (n - 1) / C::KEYS + 1;
+  k.kNext.template load<true>(k.kRow, stride, n);
+  k.vNext.template load<true>(k.vRow, stride, n);
+  k.template loadBiasTile<true>(0);
+  k.kNext.storeK(tiles[0]);
+  k.vNext.storeV(tiles[0]);
+  if (T > 1) {
+    k.kNext.template load<true>(k.kRow + (size_t)C::KEYS * stride, stride, k.left(1));
+    k.vNext.template load<true>(k.vRow + (size_t)C::KEYS * stride, stride, k.left(1));
+    k.kNext.storeK(tiles[1]);
+  }
+  __syncthreads();
+#pragma unroll
+  for (int b = 0; b < C::QBLOCKS; ++b) {
+    if (T == 1) pipeScores<C, true>(tiles[0], k.qbs[b], k.bias[b], n, qkScale, k.invScale, k.s[b]);
+    else pipeScores<C, false>(tiles[0], k.qbs[b], k.bias[b], n, qkScale, k.invScale, k.s[b]);
+  }
+  if (T > 1) k.template loadBiasTile<true>(1);
+  k.shift(true);
+
+  int t = 0;
+  for (; t + 2 < T && k.left(t + 2) >= C::KEYS; ++t) k.template step<true, false, true, false>(t);
+  for (; t < T; ++t) k.stepAt(t, T);
+
+  // lane (p, g) holds O^T[16 db + 4g + i][query p]
+#pragma unroll
+  for (int b = 0; b < C::QBLOCKS; ++b) {
+    if (queries[b] >= n) continue;
+    const float invL = 1.f / k.qbs[b].l[0];
+    const size_t pos = (size_t)task.row * n + queries[b];
+    const _Float16* gate = qkvg + pos * stride + 3 * W + task.h * D;
+    _Float16* o = out + pos * W + task.h * D;
+#pragma unroll
+    for (int db = 0; db < D / 16; ++db) {
+      const int d = 16 * db + 4 * g;
+      const half4v gl = *reinterpret_cast<const half4v*>(gate + d);
+      half4v r;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) r[i] = (_Float16)(k.qbs[b].o[db][i] * invL / (1.f + __expf(-(float)gl[i])));
+      *reinterpret_cast<half4v*>(o + d) = r;
+    }
+  }
+}
+// the pipelined grid attention's geometry: 8 wavefronts of one 16-query block, 64-key tiles
+using PipeConfig = Config<32, 8, 1, 2, 8>;
+
 // whether gridRun takes this process's unmasked 32-wide grid attention: an MI350-series GPU (gfx950), unless
 // --no-mfma-attn keeps flashGrid2R
 inline bool ready() {
@@ -465,11 +724,11 @@ void launchRows(const char* what, int n, int heads, int stride, size_t rows, Lau
 }
 // flashGrid2R's unmasked dense call (qkvg's own strides, no query bias), for head width 32 and stride a multiple of 8
 inline void gridRun(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale) {
-  using C = GridConfig;
+  using C = PipeConfig;
   const size_t rowStride = 4 * (size_t)heads * C::D;
   launchRows<C>("gridRun", n, heads, stride, rows, [&](size_t at, size_t r, unsigned blocks) {
 #if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAA     // (no other target's device code holds the kernel)
-    gridK<C><<<blocks, C::THREADS, 0, STREAM>>>(
+    gridPipeK<C><<<blocks, C::THREADS, 0, STREAM>>>(
       reinterpret_cast<const _Float16*>(qkvg + at * n * rowStride), reinterpret_cast<const _Float16*>(bias), stride,
       reinterpret_cast<_Float16*>(out + at * n * heads * C::D), n, heads, (int)r, scale * LOG2E);
 #endif
