@@ -131,6 +131,7 @@ __global__ void __launch_bounds__(THREADS, 4) triangle(TriAttnArgs a, size_t fir
   int left = a.n;
   if (left >= KEYS) {
     Tile tile = loadTile<false>(k, bias, W, left);
+    #pragma unroll 2
     for (; left >= 2 * KEYS; left -= KEYS) {
       k += stride;
       bias += KEYS;
