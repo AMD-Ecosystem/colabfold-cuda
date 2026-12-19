@@ -261,14 +261,19 @@ template <class C>
 __device__ __forceinline__ void tileAccumulate(const Tile<C>& t, QueryBlock<C>& qb, float (&s)[C::CHUNKS][8],
                                                bool first) {
   const int p = threadIdx.x & 15, g = (threadIdx.x >> 4) & 3;
-  float mTile = s[0][0];
+  // the lane's own maximum, as a tree (a chain of maxima is a chain of dependent instructions); a query's maximum
+  // over its four lanes is needed only when the shift moves, and some lane of the wavefront exceeding RESCALE_AT is
+  // the same test as some query doing so
+  float m[C::CHUNKS * 8];
 #pragma unroll
-  for (int c = 0; c < C::CHUNKS; ++c) {
+  for (int i = 0; i < C::CHUNKS * 8; ++i) m[i] = s[i / 8][i % 8];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) mTile = fmaxf(mTile, s[c][j]);
+  for (int w = C::CHUNKS * 4; w >= 1; w /= 2) {
+#pragma unroll
+    for (int i = 0; i < w; ++i) m[i] = fmaxf(m[i], m[i + w]);
   }
-  mTile = maxAcrossGroups(mTile);
-  if (first || __any(mTile > RESCALE_AT)) {   // uniform over the wavefront
+  if (first || __any(m[0] > RESCALE_AT)) {   // uniform over the wavefront
+    const float mTile = maxAcrossGroups(m[0]);
     const float shift = first ? mTile : fmaxf(mTile, 0.f);
     // nothing is accumulated before the first tile, whose shift may be far below 0 (exp2(-shift) = inf)
     const float alpha = first ? 1.f : __builtin_amdgcn_exp2f(-shift);
