@@ -1266,6 +1266,49 @@ inline void diffusionSharedBuffers(int n) {
   mg::shared("sh.dt.act", (size_t)n * C * 4);
   mg::shared("sh.dn.upd", (size_t)n * (int)M.meta("batch.dense") * 3 * 4);
 }
+// Development hook for dev/spike/diff_attn: CF_DUMP_DIFF_ATTN=DIR logs every f16 token attention call to stderr and
+// writes the inputs of the calls listed in CF_DUMP_DIFF_ATTN_AT (comma-separated, counted from 0, default 0) to
+// DIR/call<k>/ in the harness's dump format, and exits after the last of them.
+inline void dumpDiffAttnInputs(const half* qkvg, const half* bias, int stride, const float* mask, int n, int heads, int D,
+                               int rows, const float* qBias, bool sharded) {
+  static const char* dir = getenv("CF_DUMP_DIFF_ATTN");
+  if (!dir) return;
+  static int call = 0;
+  static const std::vector<int> at = [] {
+    std::vector<int> v;
+    for (const char* s = getenv("CF_DUMP_DIFF_ATTN_AT") ? getenv("CF_DUMP_DIFF_ATTN_AT") : "0"; *s; ++s) {
+      v.push_back(atoi(s));
+      while (s[1] && *s != ',') ++s;
+    }
+    return v;
+  }();
+  const int k = call++;
+  fprintf(stderr, "diffusion attention call %d: n %d rows %d heads %d D %d stride %d mask %s qBias %s%s\n", k, n, rows, heads,
+          D, stride, mask ? "yes" : "no", qBias ? "yes" : "no", sharded ? " sharded" : "");
+  if (std::find(at.begin(), at.end(), k) == at.end()) return;
+  if (mask || sharded) { fprintf(stderr, "dumpDiffAttnInputs: a masked or sharded call is not dumped\n"); lfExit(1); }
+  const size_t W = (size_t)heads * D, qkvgCount = (size_t)rows * n * 4 * W, biasCount = (size_t)heads * n * stride;
+  std::vector<half> hq(qkvgCount), hb(biasCount);
+  std::vector<float> hqb(qBias ? W : 0);
+  CK(cudaStreamSynchronize(STREAM));
+  CK(cudaMemcpy(hq.data(), qkvg, qkvgCount * 2, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(hb.data(), bias, biasCount * 2, cudaMemcpyDeviceToHost));
+  if (qBias) CK(cudaMemcpy(hqb.data(), qBias, W * 4, cudaMemcpyDeviceToHost));
+  const std::string out = std::string(dir) + "/call" + std::to_string(k);
+  if (mkdir(out.c_str(), 0755) != 0 && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", out.c_str()); lfExit(1); }
+  auto put = [&](const std::string& name, const void* p, size_t bytes) {
+    FILE* f = fopen((out + "/" + name).c_str(), "wb");
+    if (!f || fwrite(p, 1, bytes, f) != bytes || fclose(f) != 0) { fprintf(stderr, "cannot write %s/%s\n", out.c_str(), name.c_str()); lfExit(1); }
+  };
+  put("qkvg.f16", hq.data(), qkvgCount * 2);
+  put("bias.f16", hb.data(), biasCount * 2);
+  if (qBias) put("qbias.f32", hqb.data(), W * 4);
+  const std::string meta = std::to_string(n) + " " + std::to_string(rows) + " " + std::to_string(heads) + " " + std::to_string(D) +
+                           " " + std::to_string(stride) + " " + (qBias ? "1" : "0") + "\n";
+  put("meta.txt", meta.data(), meta.size());
+  fprintf(stderr, "dumped diffusion attention call %d to %s\n", k, out.c_str());
+  if (k == *std::max_element(at.begin(), at.end())) { fflush(stdout); fflush(stderr); _exit(0); }
+}
 template <class T>
 void diffusionTransformer(float* act, const float* cond, const float* mask, int n) {
   const std::string Tn = "diffusion.transformer";
@@ -1386,6 +1429,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (tc.pn16 && tc.oneBlock) refreshBlockBias(b, n);
       else if (tc.pn16 && b % perSuper == 0 && b / perSuper >= tc.kept) refreshSuperBlockBias(b / perSuper, n);
       if (shardedQ) { FLASH_QLO = sh::DLO; FLASH_QHI = sh::DLO + sh::DROWS; FLASH_BIAS_ROWS = sh::DROWS; }
+      if (!shardedQ || sh::DROWS)
+        dumpDiffAttnInputs((const half*)qkvg, tc.biasHalf[b], tc.stride, MASK_ALL_ONES ? nullptr : maskRows, n, heads, D, NS,
+                           kqNorm ? nullptr : W(B + ".qBias"), shardedQ);
       if (!shardedQ || sh::DROWS)
         flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
