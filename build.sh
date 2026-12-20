@@ -18,7 +18,7 @@
 #   --rpath='$ORIGIN/../../nvidia/cublas/lib'   where the binaries look for cuBLAS (pip's nvidia-cublas-cu12)
 #   --cuda-home=<toolkit dir>                  where CUPTI's header is looked for (default: the nvcc on the PATH's)
 # AMD GPUs (ROCm): with hipcc on the PATH and no nvcc, or --rocm-path=<ROCm dir> (whose bin/hipcc is used), the ports
-# are compiled with hipcc for the card offload-arch reports, or for --archs="gfx942 gfx1100"; cf-af3 and cf-af2 so far.
+# are compiled with hipcc for the card offload-arch reports, or for --archs="gfx942 gfx1100"; cf-af3, cf-af2 and cf-ef2 so far.
 # A TEST build only: --define=NAME[=VALUE] (repeatable) compiles the ports with -DNAME[=VALUE] - the shared-scratch
 # proof (af3/src/common.cuh, LF_SCRATCH_PROOF; dev/scratch_proof.py), never a shipped binary's.
 # No environment variable is read: every setting is one of these flags.
@@ -50,7 +50,7 @@ for a in $archs; do
     case "$a" in *[!0-9a]*|'') echo "--archs= takes compute capabilities like \"75 80 90\", not '$a'" >&2; exit 1 ;; esac
   fi
 done
-if [ ${#ports[@]} = 0 ]; then ports=(af3 af2 ef2); [ -z "$hipcc_bin" ] || ports=(af3 af2); fi
+[ ${#ports[@]} -gt 0 ] || ports=(af3 af2 ef2)
 for port in "${ports[@]}"; do      # (named before anything is forked: a typo must not leave half a build running)
   case "$port" in af3|af2|plm|ef2|msap|mfold|bioemu2|rfd4p|featurise) ;; *) echo "unknown port $port (af3, af2, plm, ef2, msap, mfold, bioemu2, rfd4p, featurise)" >&2; exit 1 ;; esac
   [ -z "$hipcc_bin" ] || case "$port" in af3|af2|ef2|featurise) ;; *) echo "$port is not yet available on ROCm (af3, af2, ef2)" >&2; exit 1 ;; esac
