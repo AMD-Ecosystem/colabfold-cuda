@@ -196,7 +196,18 @@ __global__ void templatePairInputMonomerK(const int* __restrict__ tAatype, const
   float d2 = 0.f;
   for (int k = 0; k < 3; ++k) {
     float d = tPos[((size_t)i * 37 + pi) * 3 + k] - tPos[((size_t)j * 37 + pj) * 3 + k];
-    d2 += Fast ? d * d : __fmul_rn(d, d);  // JAX squares before reducing. FMA can cross a strict bin edge.
+    // JAX squares before reducing. FMA can cross a strict bin edge.
+    if constexpr (Fast) {
+      d2 += d * d;
+    } else {
+#if defined(__HIP__)
+      // (HIP's __fmul_rn is a plain multiply, which contraction would fuse into the add)
+#pragma clang fp contract(off)
+      d2 += d * d;
+#else
+      d2 += __fmul_rn(d, d);
+#endif
+    }
   }
   float lo0 = 3.25f + (50.75f - 3.25f) * lane / 38.f, hi0 = 3.25f + (50.75f - 3.25f) * (lane + 1) / 38.f;
   uint32_t m0 = __ballot_sync(~0u, d2 > lo0 * lo0 && d2 < hi0 * hi0);
