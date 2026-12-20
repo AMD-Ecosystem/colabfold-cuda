@@ -1067,6 +1067,7 @@ __global__ void opmPackTbfK(const half* __restrict__ T, const float* __restrict_
 // deepest alignment it takes.
 inline constexpr int OPM_SHALLOW = 128;
 #include "../../af3/src/tricontract.cuh"   // (bf16Gemms: past 1e10 multiply-adds a channel, the one-channel pick; fp8GemmTN)
+#include "../../af3/src/trimul_mfma.cuh"   // (an MI350-series GPU: the triangle layers' projections on the matrix cores)
 // the deep contraction's operands transposed to [L*O][Sp], the rows contiguous (the one layout an FP8 GEMM takes), e4m3,
 // the rows past rowsN zero
 __global__ void opmToF8K(const half* in, __nv_fp8_e4m3* out, int rowsN, int Sp, int LO) {
@@ -1729,13 +1730,20 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     TriFused w = triFusedWeights(T, blk, C);
     __nv_bfloat16* a = scratch<__nv_bfloat16>("ftri.abf", plane * C); __nv_bfloat16* b = scratch<__nv_bfloat16>("ftri.bbf", plane * C);
     half* t2 = scratch<half>("ftri.t2", plane * C);
-    if (!triInSets(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wt, a, b, t2, L, Lp, plane, w.bias))
+    // (an MI350-series GPU, an f32 pair: both stages on the matrix cores' own layouts, trimul_mfma.cuh)
+    const bool inMfma = !PAIR16 && mfmatri::triInReady() &&
+      mfmatri::triInRunBiased(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wpg,
+                              PH(T + "/gating_linear/weights", blk), w.bias, a, b, t2, L, Lp, plane);
+    if (!inMfma && !triInSets(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wt, a, b, t2, L, Lp, plane, w.bias))
       triInRaw<__nv_bfloat16, true>(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk),
                                     w.wpg, PH(T + "/gating_linear/weights", blk), w.bias, a, b, t2, L, Lp, plane);
     __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.pbf", plane * C);
     triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod);
-    if (!triOutSets(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                    PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, dst, L, Lp, plane))
+    const bool outMfma = !PAIR16 && mfmatri::triOutReady() &&
+      mfmatri::triOutRunBiased(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                               PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, dst, L, Lp, plane);
+    if (!outMfma && !triOutSets(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                                PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, dst, L, Lp, plane))
       triOutRaw<__nv_bfloat16, true>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
                                      PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, dst, L, Lp,
                                      plane);
@@ -1943,6 +1951,10 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   // 2.5x its time, flash8 no faster than the f16 kernel's five key tiles - and is level at 261, 729 -> 662 at 522)
   const bool f8 = w.Dp == 32 && !mask && fp8Attn() && L >= 256;
   const size_t f8Row = f8 ? (size_t)3 * Wp : 0;            // (k8, v8 and the transposed v: bytes an element)
+  // (an MI350-series GPU, an f32 pair, 128-wide heads: the input and output projections on the matrix cores' own layouts,
+  // trimul_mfma.cuh; the gate's bias is qkvgBias's last C; gridInRun declines a masked attention, as in cf-af3)
+  const bool mfmaIn = C == 128 && Wp == C && H <= 16 && !f8 && !PAIR16 && mfmatri::gridInReady();
+  const bool mfmaOut = C == 128 && Wp == C && !PAIR16 && mfmatri::gridOutReady();
   // every row in one pass whenever the card has the room for its q/k/v/gate and output (what they already
   // hold counted, so each pass decides alike) - not below a fixed 32nd of the card: at 1,566 residues
   // 17.43 -> 16.43 s, at 2,088 35.80 -> 34.19 s (peak 7.9 -> 10.7 and 12.0 -> 17.1 GB on 40 GB); the
@@ -1957,7 +1969,9 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", pairs * 2 * Wp) : nullptr;
     // (sm_12x: V written straight into flash8's transposed form, no fp8VtK pass - the same bytes)
     uint8_t* vt8 = f8 && ccMajor() == 12 ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
-    if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, vt8, C, 4 * Wp))
+    if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, vt8, C, 4 * Wp) &&
+        !(mfmaIn && mfmatri::gridInRun(pair, false, mask, lnS, lnO, w.qkvg, w.qkvgBias + 3 * C, qkvg, L, 0, pairs, tr, Wb, bias,
+                                       H, stride, tr, 0, SIZE_MAX)))
       if (!gridInSets(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, pairs, tr, Wb, bias, H, stride, kv8, C, 4 * Wp, tr))
         gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12, vt8);
     half* o = scratch<half>("fatt.o", pairs * Wp);
@@ -1969,7 +1983,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     // pair - on Colab's RTX PRO 6000 54 calls of cublasLt's globalKernel a 2,500-residue pass, and timing its other
     // candidates found none without it)
     if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, dst, false, pairs, Wp, C, ob, false, 1.f);
-    else gridOutRaw<C>(o, w.out, ob, dst, L, 0, pairs, tr, true, true);
+    else if (!(mfmaOut && mfmatri::gridOutRun(o, w.out, ob, dst, false, L, 0, pairs, tr))) gridOutRaw<C>(o, w.out, ob, dst, L, 0, pairs, tr, true, true);
     return;
   }
   {   // the bias, all of it before any row is attended (and before any is written): LN + the 16-column
@@ -1986,12 +2000,15 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", R * L * 2 * Wp) : nullptr;
   for (size_t b0 = 0; b0 < (size_t)L; b0 += R) {
     size_t bc = std::min(R, (size_t)L - b0), rows = bc * L;
-    if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, nullptr, C, 4 * Wp))
+    if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, nullptr, C, 4 * Wp) &&
+        !(mfmaIn && mfmatri::gridInRun(pair, false, mask, lnS, lnO, w.qkvg, w.qkvgBias + 3 * C, qkvg, L, b0 * L, rows, tr, nullptr,
+                                       nullptr, 0, 0, false, 0, SIZE_MAX)))
       gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, ccMajor() == 12);
     if (f8) flash8Run(qkvg, kv8, kv8 + rows * Wp, bias, stride, o, L, H, bc, scale, nullptr);
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, b0, bc, tr, scale);
     if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, dst + b0 * L * C, false, rows, Wp, C, ob, false, 1.f);
-    else gridOutRaw<C>(o, w.out, ob, dst, L, b0 * L, rows, tr, true, true);
+    else if (!(mfmaOut && mfmatri::gridOutRun(o, w.out, ob, dst, false, L, b0 * L, rows, tr)))
+      gridOutRaw<C>(o, w.out, ob, dst, L, b0 * L, rows, tr, true, true);
   }
 }
 inline void triangleAttention(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,

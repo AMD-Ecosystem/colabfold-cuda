@@ -5,7 +5,8 @@
 //   gridInK, the triangle attention's input projection (gridInK's contract there, its AF3 form): q, k, v and the gate,
 //     row-major, for a window of the call's rows, and with `bias` the pair bias of every row in the attention's layout;
 //   triOutK, the triangle multiplication's output stage (triOutPK's contract): pair += (LN(prod) Wout) * sigmoid(t2);
-//   gridOutK, the triangle attention's output projection (gridOutK's contract there): pair += gathered Wout (+ bias).
+//   gridOutK, the triangle attention's output projection (gridOutK's contract there): pair += gathered Wout (+ bias);
+//   triInBiasK and triOutBiasK, the two triangle multiplication stages with AlphaFold 2's biases.
 // triOutK and gridOutK are described where they are defined; the rest of this comment is about the first two.
 //
 // The weights stay in registers. A workgroup is eight wavefronts, each owning five 16-column tiles of the output (5
@@ -285,9 +286,25 @@ __device__ __forceinline__ void load4f(float (&v)[4], const float* p) {
 // a masked (or padding) pair's a and b are exactly zero, whatever its row holds
 __device__ __forceinline__ float gated(float p, float g, float m) { return m == 0.f ? 0.f : p * sigmoid(g) * m; }
 
-// triInK's 16-row block for this wavefront: its five tiles' products and their stores
-__device__ __forceinline__ void triInBlock(const half8v (&w)[TILES][KB], const _Float16* xs, const float* ms, int rb,
-                                           unsigned q0, size_t cs, __hip_bfloat16* a, __hip_bfloat16* b, _Float16* t2) {
+// triInK's biases (AlphaFold 2's; AF3 has none) for this lane: the projection's and the gate's of its channel's a and b
+// (tiles 0-3, one column a lane) and the gating linear's of its four t2 columns. bias is [5C] in Wpg's column order,
+// then the gating linear's [C].
+struct TriInBias {
+  float ab[4] = {}, t2[4] = {};
+  __device__ void load(const float* bias) {
+    const int lane = threadIdx.x & (WAVE - 1), p = lane & 15, g = lane >> 4, wave = threadIdx.x / WAVE;
+    const int ch = 16 * wave + p;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) ab[t] = bias[(t >> 1) * 2 * C + 2 * ch + (t & 1)];
+    load4f(t2, bias + 4 * C + 16 * wave + 4 * g);
+  }
+};
+
+// triInK's 16-row block for this wavefront: its five tiles' products (plus their biases, with BIAS) and their stores
+template <bool BIAS>
+__device__ __forceinline__ void triInBlock(const half8v (&w)[TILES][KB], const TriInBias& bv, const _Float16* xs,
+                                           const float* ms, int rb, unsigned q0, size_t cs, __hip_bfloat16* a,
+                                           __hip_bfloat16* b, _Float16* t2) {
   const int lane = threadIdx.x & (WAVE - 1), p = lane & 15, g = lane >> 4, wave = threadIdx.x / WAVE;
   half8v x[KB];
   blockOperands(xs, rb, x);
@@ -297,6 +314,14 @@ __device__ __forceinline__ void triInBlock(const half8v (&w)[TILES][KB], const _
 #pragma unroll
     for (int t = 0; t < 4; ++t) acc[t] = mma(x[kb], w[t][kb], acc[t]);
     acc[4] = mma(w[4][kb], x[kb], acc[4]);
+  }
+  if constexpr (BIAS) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+      for (int t = 0; t < 4; ++t) acc[t][i] += bv.ab[t];
+      acc[4][i] += bv.t2[i];
+    }
   }
   float mv[4];
   load4f(mv, ms + 16 * rb + 4 * g);
@@ -310,30 +335,48 @@ __device__ __forceinline__ void triInBlock(const half8v (&w)[TILES][KB], const _
          packF16(acc[4][2], acc[4][3]));
 }
 
+// triInK's body, a macro so that AF3's triInK compiles to the code it had before triInBiasK (whose name and
+// parameters a template parameter would change); the kernel defines BIAS and bias
+#define MFMATRI_TRI_IN_BODY \
+  __shared__ alignas(16) _Float16 xs[2][ROWS * LDX];   /* (read and written 16 bytes at a time) */                                \
+  __shared__ alignas(16) float ms[2][ROWS];                                                                                       \
+  const size_t cs = (size_t)pl.np * pl.np;                                                                                        \
+  const unsigned tiles = (unsigned)((cs + ROWS - 1) / ROWS);                                                                      \
+  half8v w[TILES][KB];                                                                                                            \
+  loadWeights(packed, w);                                                                                                         \
+  TriInBias bv;                                                                                                                   \
+  if constexpr (BIAS) bv.load(bias);                                                                                              \
+  LnParams ln;                                                                                                                    \
+  ln.load(lnScale, lnOffset);                                                                                                     \
+  TileRows<PT, Plane> rows;                                                                                                       \
+  unsigned tile = blockIdx.x;                                                                                                     \
+  if (tile < tiles) rows.load(pair, pl, tile * ROWS);                                                                             \
+  for (int buf = 0; tile < tiles; tile += gridDim.x, buf ^= 1) {                                                                  \
+    const unsigned q0 = tile * ROWS;                                                                                              \
+    rows.normalize(ln, mask, pl, q0, xs[buf], ms[buf]);                                                                           \
+    /* (the buffer written here was last read before the previous tile's barrier) */                                              \
+    if (tile + gridDim.x < tiles) rows.load(pair, pl, (tile + gridDim.x) * ROWS);                                                 \
+    __syncthreads();                                                                                                              \
+_Pragma("unroll 1")                                                                                                               \
+    for (int rb = 0; rb < ROW_BLOCKS && q0 + 16 * rb < cs; ++rb) triInBlock<BIAS>(w, bv, xs[buf], ms[buf], rb, q0, cs, a, b, t2); \
+  }                                                                                                                               \
+
 template <class PT>
 __global__ void __launch_bounds__(THREADS) triInK(const PT* __restrict__ pair, const float* __restrict__ mask, Plane pl,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const _Float16* __restrict__ packed,
     __hip_bfloat16* __restrict__ a, __hip_bfloat16* __restrict__ b, _Float16* __restrict__ t2) {
-  __shared__ alignas(16) _Float16 xs[2][ROWS * LDX];   // (read and written 16 bytes at a time)
-  __shared__ alignas(16) float ms[2][ROWS];
-  const size_t cs = (size_t)pl.np * pl.np;
-  const unsigned tiles = (unsigned)((cs + ROWS - 1) / ROWS);
-  half8v w[TILES][KB];
-  loadWeights(packed, w);
-  LnParams ln;
-  ln.load(lnScale, lnOffset);
-  TileRows<PT, Plane> rows;
-  unsigned tile = blockIdx.x;
-  if (tile < tiles) rows.load(pair, pl, tile * ROWS);
-  for (int buf = 0; tile < tiles; tile += gridDim.x, buf ^= 1) {
-    const unsigned q0 = tile * ROWS;
-    rows.normalize(ln, mask, pl, q0, xs[buf], ms[buf]);
-    // (the buffer written here was last read before the previous tile's barrier)
-    if (tile + gridDim.x < tiles) rows.load(pair, pl, (tile + gridDim.x) * ROWS);
-    __syncthreads();
-#pragma unroll 1
-    for (int rb = 0; rb < ROW_BLOCKS && q0 + 16 * rb < cs; ++rb) triInBlock(w, xs[buf], ms[buf], rb, q0, cs, a, b, t2);
-  }
+  constexpr bool BIAS = false;
+  const float* bias = nullptr;
+  MFMATRI_TRI_IN_BODY
+}
+// triInK with AlphaFold 2's biases: bias [5C] as triInRaw takes it (TriInBias)
+template <class PT>
+__global__ void __launch_bounds__(THREADS) triInBiasK(const PT* __restrict__ pair, const float* __restrict__ mask, Plane pl,
+    const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const _Float16* __restrict__ packed,
+    __hip_bfloat16* __restrict__ a, __hip_bfloat16* __restrict__ b, _Float16* __restrict__ t2,
+    const float* __restrict__ bias) {
+  constexpr bool BIAS = true;
+  MFMATRI_TRI_IN_BODY
 }
 
 // gridInK's outputs: q, k, v and gate for the window [wlo, wlo + wRows) of the rows, out[(q - wlo)][4C], the gate's
@@ -459,79 +502,97 @@ struct Pair4<float> {
   __device__ static void store(void* p, const float (&o)[4]) { __builtin_memcpy(__builtin_assume_aligned(p, 16), o, sizeof(o)); }
 };
 
+// triOutK's body, a macro so that AF3's triOutK compiles to the code it had before triOutBiasK (whose name and
+// parameters a template parameter would change); the kernel defines BIAS and bias
+#define MFMATRI_TRI_OUT_BODY \
+  __shared__ float raw[OUT_ROWS * LDR];                                                                            \
+  __shared__ alignas(16) _Float16 xs[OUT_ROWS * LDX];   /* (read and written 16 bytes at a time) */                \
+  const int lane = threadIdx.x & (WAVE - 1), wave = threadIdx.x / WAVE, p = lane & 15, g = lane >> 4;              \
+  const size_t cs = (size_t)pl.np * pl.np;                                                                         \
+  const unsigned tiles = (unsigned)(cs / OUT_ROWS);                                                                \
+  half8v w[KB];                                                                                                    \
+_Pragma("unroll")                                                                                                  \
+  for (int kb = 0; kb < KB; ++kb)                                                                                  \
+    w[kb] = *reinterpret_cast<const half8v*>(packed + (wave * TILES * KB + kb) * FRAG_HALVES + lane * 8);          \
+  LnParams ln;                                                                                                     \
+  ln.load(cnScale, cnOffset);                                                                                      \
+  /* the output projection's bias of this lane's four columns (AlphaFold 2's; AF3 has none) */                     \
+  float ob[4] = {};                                                                                                \
+  if constexpr (BIAS) load4f(ob, bias + 16 * wave + 4 * g);                                                        \
+  /* this thread's share of a tile's product: channel ch, rows r16 .. r16 + 15 */                                  \
+  const int ch = threadIdx.x / 4, r16 = 16 * (threadIdx.x % 4);                                                    \
+  const __hip_bfloat16* src = prod + (size_t)ch * cs + r16;                                                        \
+  Slice16<__hip_bfloat16> next;                                                                                    \
+  unsigned tile = blockIdx.x;                                                                                      \
+  if (tile < tiles) next.load(src + (size_t)tile * OUT_ROWS);                                                      \
+  for (; tile < tiles; tile += gridDim.x) {                                                                        \
+    const unsigned q0 = tile * OUT_ROWS;                                                                           \
+_Pragma("unroll")                                                                                                  \
+    for (int i = 0; i < 16; ++i) raw[(r16 + i) * LDR + ch] = next.at(i);                                           \
+    if (tile + gridDim.x < tiles) next.load(src + (size_t)(tile + gridDim.x) * OUT_ROWS);                          \
+    __syncthreads();                                                                                               \
+    {                                                                                                              \
+      /* the centre norm: a thread a row's 16 channels, as TileRows::normalize */                                  \
+      const int row = threadIdx.x / LN_LANES, l = threadIdx.x % LN_LANES;                                          \
+      float v[16];                                                                                                 \
+_Pragma("unroll")                                                                                                  \
+      for (int i = 0; i < 16; ++i) v[i] = raw[row * LDR + 16 * l + i];                                             \
+      const float mean = sumOverRow(pairwiseSum(v)) / C;                                                           \
+      float d[16];                                                                                                 \
+_Pragma("unroll")                                                                                                  \
+      for (int i = 0; i < 16; ++i) d[i] = (v[i] - mean) * (v[i] - mean);                                           \
+      const float inv = rsqrtf(sumOverRow(pairwiseSum(d)) / C + 1e-5f);                                            \
+      half8v o[2];                                                                                                 \
+_Pragma("unroll")                                                                                                  \
+      for (int i = 0; i < 16; ++i) o[i >> 3][i & 7] = (_Float16)((v[i] - mean) * inv * ln.sc[i] + ln.of[i]);       \
+      half8v* dst = reinterpret_cast<half8v*>(xs + row * LDX + 16 * l);                                            \
+      dst[0] = o[0]; dst[1] = o[1];                                                                                \
+    }                                                                                                              \
+    __syncthreads();                                                                                               \
+    /* the epilogue's operands first, so the products cover their latency */                                       \
+    int pr[OUT_ROWS / 16];                                                                                         \
+    half4v gate[OUT_ROWS / 16];                                                                                    \
+    Pair4<PT> old[OUT_ROWS / 16];                                                                                  \
+_Pragma("unroll")                                                                                                  \
+    for (int rb = 0; rb < OUT_ROWS / 16; ++rb) {                                                                   \
+      const unsigned q = q0 + 16 * rb + p;                                                                         \
+      pr[rb] = pl.pairOf(q);                                                                                       \
+      if (pr[rb] >= 0) {                                                                                           \
+        gate[rb] = *reinterpret_cast<const half4v*>(t2 + (size_t)q * C + 16 * wave + 4 * g);                       \
+        old[rb].load(pair + (size_t)pr[rb] * C + 16 * wave + 4 * g);                                               \
+      }                                                                                                            \
+    }                                                                                                              \
+_Pragma("unroll")                                                                                                  \
+    for (int rb = 0; rb < OUT_ROWS / 16; ++rb) {                                                                   \
+      half8v x[KB];                                                                                                \
+      blockOperands(xs, rb, x);                                                                                    \
+      float4v acc = {};                                                                                            \
+_Pragma("unroll")                                                                                                  \
+      for (int kb = 0; kb < KB; ++kb) acc = mmaAdd(w[kb], x[kb], acc);                                             \
+      if (pr[rb] < 0) continue;                                                                                    \
+      const half4v gt = gate[rb];                                                                                  \
+      float o[4];                                                                                                  \
+_Pragma("unroll")                                                                                                  \
+      for (int i = 0; i < 4; ++i) o[i] = old[rb].at(i) + (BIAS ? acc[i] + ob[i] : acc[i]) * sigmoid((float)gt[i]); \
+      Pair4<PT>::store(pair + (size_t)pr[rb] * C + 16 * wave + 4 * g, o);                                          \
+    }                                                                                                              \
+  }                                                                                                                \
+
 template <class PT>
 __global__ void __launch_bounds__(THREADS) triOutK(const __hip_bfloat16* __restrict__ prod, const _Float16* __restrict__ t2,
     Plane pl, const float* __restrict__ cnScale, const float* __restrict__ cnOffset, const _Float16* __restrict__ packed,
     PT* __restrict__ pair) {
-  __shared__ float raw[OUT_ROWS * LDR];
-  __shared__ alignas(16) _Float16 xs[OUT_ROWS * LDX];   // (read and written 16 bytes at a time)
-  const int lane = threadIdx.x & (WAVE - 1), wave = threadIdx.x / WAVE, p = lane & 15, g = lane >> 4;
-  const size_t cs = (size_t)pl.np * pl.np;
-  const unsigned tiles = (unsigned)(cs / OUT_ROWS);
-  half8v w[KB];
-#pragma unroll
-  for (int kb = 0; kb < KB; ++kb)
-    w[kb] = *reinterpret_cast<const half8v*>(packed + (wave * TILES * KB + kb) * FRAG_HALVES + lane * 8);
-  LnParams ln;
-  ln.load(cnScale, cnOffset);
-  // this thread's share of a tile's product: channel ch, rows r16 .. r16 + 15
-  const int ch = threadIdx.x / 4, r16 = 16 * (threadIdx.x % 4);
-  const __hip_bfloat16* src = prod + (size_t)ch * cs + r16;
-  Slice16<__hip_bfloat16> next;
-  unsigned tile = blockIdx.x;
-  if (tile < tiles) next.load(src + (size_t)tile * OUT_ROWS);
-  for (; tile < tiles; tile += gridDim.x) {
-    const unsigned q0 = tile * OUT_ROWS;
-#pragma unroll
-    for (int i = 0; i < 16; ++i) raw[(r16 + i) * LDR + ch] = next.at(i);
-    if (tile + gridDim.x < tiles) next.load(src + (size_t)(tile + gridDim.x) * OUT_ROWS);
-    __syncthreads();
-    {
-      // the centre norm: a thread a row's 16 channels, as TileRows::normalize
-      const int row = threadIdx.x / LN_LANES, l = threadIdx.x % LN_LANES;
-      float v[16];
-#pragma unroll
-      for (int i = 0; i < 16; ++i) v[i] = raw[row * LDR + 16 * l + i];
-      const float mean = sumOverRow(pairwiseSum(v)) / C;
-      float d[16];
-#pragma unroll
-      for (int i = 0; i < 16; ++i) d[i] = (v[i] - mean) * (v[i] - mean);
-      const float inv = rsqrtf(sumOverRow(pairwiseSum(d)) / C + 1e-5f);
-      half8v o[2];
-#pragma unroll
-      for (int i = 0; i < 16; ++i) o[i >> 3][i & 7] = (_Float16)((v[i] - mean) * inv * ln.sc[i] + ln.of[i]);
-      half8v* dst = reinterpret_cast<half8v*>(xs + row * LDX + 16 * l);
-      dst[0] = o[0]; dst[1] = o[1];
-    }
-    __syncthreads();
-    // the epilogue's operands first, so the products cover their latency
-    int pr[OUT_ROWS / 16];
-    half4v gate[OUT_ROWS / 16];
-    Pair4<PT> old[OUT_ROWS / 16];
-#pragma unroll
-    for (int rb = 0; rb < OUT_ROWS / 16; ++rb) {
-      const unsigned q = q0 + 16 * rb + p;
-      pr[rb] = pl.pairOf(q);
-      if (pr[rb] >= 0) {
-        gate[rb] = *reinterpret_cast<const half4v*>(t2 + (size_t)q * C + 16 * wave + 4 * g);
-        old[rb].load(pair + (size_t)pr[rb] * C + 16 * wave + 4 * g);
-      }
-    }
-#pragma unroll
-    for (int rb = 0; rb < OUT_ROWS / 16; ++rb) {
-      half8v x[KB];
-      blockOperands(xs, rb, x);
-      float4v acc = {};
-#pragma unroll
-      for (int kb = 0; kb < KB; ++kb) acc = mmaAdd(w[kb], x[kb], acc);
-      if (pr[rb] < 0) continue;
-      const half4v gt = gate[rb];
-      float o[4];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) o[i] = old[rb].at(i) + acc[i] * sigmoid((float)gt[i]);
-      Pair4<PT>::store(pair + (size_t)pr[rb] * C + 16 * wave + 4 * g, o);
-    }
-  }
+  constexpr bool BIAS = false;
+  const float* bias = nullptr;
+  MFMATRI_TRI_OUT_BODY
+}
+// triOutK with AlphaFold 2's output projection bias ([C])
+template <class PT>
+__global__ void __launch_bounds__(THREADS) triOutBiasK(const __hip_bfloat16* __restrict__ prod,
+    const _Float16* __restrict__ t2, Plane pl, const float* __restrict__ cnScale, const float* __restrict__ cnOffset, const _Float16* __restrict__ packed,
+    PT* __restrict__ pair, const float* __restrict__ bias) {
+  constexpr bool BIAS = true;
+  MFMATRI_TRI_OUT_BODY
 }
 
 // gridOutK: pair[(r, s)] += gathered[q] Wout (+ ob) for a call's rows q (Q = q0 + q = r n + s; the pair (s, r) when tr),
@@ -647,6 +708,23 @@ inline bool triInRun(const float* pair, bool pairBf16, const float* mask, const 
 #endif
   return true;
 }
+// ...and its AlphaFold 2 form (triInRaw<bf16, true>: bias [5C] as triInRaw takes it)
+// (templates, so that the biased kernels are instantiated only where they are called)
+template <class PT>
+inline bool triInRunBiased(const PT* pair, const float* mask, const float* lnScale, const float* lnOffset,
+                           const half* wpg, const half* wg, const float* bias, __hip_bfloat16* a, __hip_bfloat16* b,
+                           half* t2, int n, int np, size_t cs) {
+  if (n <= 0 || np % 8 || np < n || cs != (size_t)np * np || cs + ROWS > INT_MAX || !bias) return false;
+  const _Float16* packed = packedWeights<TRI_IN>(wpg, wg);
+  const Plane pl{n, np};
+  const unsigned tiles = (unsigned)((cs + ROWS - 1) / ROWS);
+#if LF_MFMATRI_BUILT
+  static const unsigned slots = residentGroups(triInBiasK<PT>);
+  triInBiasK<PT><<<std::min(slots, tiles), THREADS, 0, STREAM>>>(
+      pair, mask, pl, lnScale, lnOffset, packed, a, b, reinterpret_cast<_Float16*>(t2), bias);
+#endif
+  return true;
+}
 // gridInRaw's AF3 form (C 128, q/k/v/gate 4C wide, f16 out, no e4m3 outputs) on the matrix cores; gateBias the gate's
 // bias ([C], or null); false where it does not apply. An attention with a pair mask (mask non-null) is declined: a masked
 // pair's row is projected like any other, and the masked attention still reads its k and v, so a non-finite value there
@@ -697,6 +775,21 @@ inline bool triOutRun(const __hip_bfloat16* prod, const float* cnScale, const fl
 #endif
   return true;
 }
+// ...and its AlphaFold 2 form (triOutRaw<bf16, true>: the output projection's bias [C])
+template <class PT>
+inline bool triOutRunBiased(const __hip_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* wout,
+                            const float* bias, const half* t2, PT* pair, int n, int np, size_t cs) {
+  if (n <= 0 || np % 8 || np < n || cs != (size_t)np * np || cs > INT_MAX || !bias) return false;
+  const _Float16* packed = packedWeights<TRI_OUT>(wout, wout);
+  const Plane pl{n, np};
+  const unsigned tiles = (unsigned)(cs / OUT_ROWS);
+#if LF_MFMATRI_BUILT
+  static const unsigned slots = residentGroups(triOutBiasK<PT>);
+  triOutBiasK<PT><<<std::min(slots, tiles), THREADS, 0, STREAM>>>(
+      prod, reinterpret_cast<const _Float16*>(t2), pl, cnScale, cnOffset, packed, pair, bias);
+#endif
+  return true;
+}
 // gridOutRaw's C 128 form on the matrix cores (ob the output projection's bias, or null); false where it does not apply
 inline bool gridOutRun(const half* gathered, const half* wout, const float* ob, float* pair, bool pairBf16, int n,
                        size_t q0, size_t rows, bool tr) {
@@ -727,5 +820,7 @@ template <class... A> inline bool triInRun(A&&...) { return false; }
 template <class... A> inline bool gridInRun(A&&...) { return false; }
 template <class... A> inline bool triOutRun(A&&...) { return false; }
 template <class... A> inline bool gridOutRun(A&&...) { return false; }
+template <class... A> inline bool triInRunBiased(A&&...) { return false; }
+template <class... A> inline bool triOutRunBiased(A&&...) { return false; }
 }  // namespace mfmatri
 #endif
