@@ -23,7 +23,8 @@
 // X^T), and so do the packed weights (B = W, or A = W^T), so the product's orientation is picked per output:
 //   D = X W:        lane (p, g) has rows 4g .. 4g + 3 of column p - a and b (channel-major: one 8-byte store a channel)
 //                   and the bias (head-major);
-//   D^T = W^T X^T:  lane (p, g) has columns 4g .. 4g + 3 of row p - t2 and q/k/v/gate (row-major: 8 bytes a row).
+//   D^T = W^T X^T:  lane (p, g) has columns 4g .. 4g + 3 of row p - t2 and q/k/v/gate (row-major: 8 bytes a row;
+//                   q/k/v/gate then turned through LDS into whole 128-byte stores, see gridBlock).
 // The numerics are the kernels' they replace: the LayerNorm in f32 rounded to f16, f16 products with f32 accumulation,
 // outputs rounded once; the LayerNorm's sums are taken pairwise, and a masked or padding pair's a and b are exactly
 // zero whatever its row holds.
@@ -72,6 +73,12 @@ constexpr int GRID_NB = 16;             // and its bias projection's (heads, pad
 constexpr int ROWS = 64;
 constexpr int ROW_BLOCKS = ROWS / 16;
 static_assert(ROWS % LN_ROWS == 0 && ROW_BLOCKS <= WAVES, "a tile is whole LayerNorm passes, a bias block a wavefront");
+// gridInK's: measured on an MI355X at 4967 and 1208 tokens (a direction, bf16 pair, stores as in gridBlock before they
+// went through LDS), 128 rows took 0.84 and 0.90 times 64's time (the loads in flight a CU double), 256 0.83 and 0.89.
+// With the staged stores, 88 KiB of LDS: gfx950's alone.
+constexpr int GRID_ROWS = 128;
+constexpr int GRID_ROW_BLOCKS = GRID_ROWS / 16;
+static_assert(GRID_ROWS % LN_ROWS == 0 && GRID_ROW_BLOCKS <= WAVES, "as ROWS");
 
 // c + A (16 x 32) B (32 x 16) with each lane's eight k slots as above. Where the 32-deep instruction is missing, two
 // 16-deep ones take slots 0-3 and 4-7: a lane's A slot still meets the same B slot, so the sum is the same up to the
@@ -210,9 +217,9 @@ struct LnParams {
 };
 // The rows of a tile that this thread loads and normalizes: rows LN_ROWS r + (thread / LN_LANES), channels 16 (thread %
 // LN_LANES) ..
-template <class PT, class RowMap>
+template <class PT, class RowMap, int TILE_ROWS = ROWS>
 struct TileRows {
-  static constexpr int PER = ROWS / LN_ROWS;
+  static constexpr int PER = TILE_ROWS / LN_ROWS;
   Slice16<PT> raw[PER];
   __device__ void load(const PT* pair, const RowMap& rm, unsigned q0) {
     const int r0 = threadIdx.x / LN_LANES, c0 = 16 * (threadIdx.x % LN_LANES);
@@ -350,12 +357,19 @@ constexpr float LOG2E_F = 1.4426950408889634f;
 
 // gridInK's 16-row block for this wavefront: its four q/k/v/gate tiles where the block meets the window, and where
 // there is a bias and this wavefront takes the block's bias, the bias projection
+constexpr int LDO = 64 + 8;             // a row of a wavefront's staged q/k/v/gate columns, halves
+// orders this wavefront's LDS accesses on either side of it (its lanes exchange values through LDS)
+__device__ __forceinline__ void waveLdsBarrier() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+  __builtin_amdgcn_wave_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+}
 __device__ __forceinline__ void gridBlock(const half8v (&w)[TILES][KB], const float (&qbv)[4][4], const _Float16* xs, int rb,
-                                          unsigned q0, const GridRows& rm, const GridOut& go) {
+                                          unsigned q0, const GridRows& rm, const GridOut& go, _Float16* stage) {
   const int lane = threadIdx.x & (WAVE - 1), p = lane & 15, g = lane >> 4, wave = threadIdx.x / WAVE;
   const unsigned qb0 = q0 + 16 * rb;                     // the block's first row
   const bool inWindow = qb0 < go.wlo + go.wRows && qb0 + 16 > go.wlo;
-  const bool biasHere = go.bias && wave == (rb + WAVES - ROW_BLOCKS) % WAVES;
+  const bool biasHere = go.bias && wave == (rb + WAVES - GRID_ROW_BLOCKS) % WAVES;
   if (!inWindow && !biasHere) return;
   half8v x[KB];
   blockOperands(xs, rb, x);
@@ -366,14 +380,25 @@ __device__ __forceinline__ void gridBlock(const half8v (&w)[TILES][KB], const fl
 #pragma unroll
       for (int t = 0; t < 4; ++t) acc[t] = mma(w[t][kb], x[kb], acc[t]);
     }
-    const unsigned q = qb0 + p;
-    if (q >= go.wlo && q - go.wlo < go.wRows) {
-      _Float16* dst = go.out + (size_t)(q - go.wlo) * GRID_NQ + 64 * wave + 4 * g;
+    // the block's 16 rows of this wavefront's 64 columns turned through LDS, so that each store writes 128 contiguous
+    // bytes of a row (eight rows a store) where the products' layout gives 8 bytes a row: 0.80 times the time of the
+    // direct stores at 4967 tokens, 0.78 at 1208 (MI355X)
+    waveLdsBarrier();
 #pragma unroll
-      for (int t = 0; t < 4; ++t) {
-        const float* b = qbv[t];
-        store2(dst + 16 * t, packF16(acc[t][0] + b[0], acc[t][1] + b[1]), packF16(acc[t][2] + b[2], acc[t][3] + b[3]));
-      }
+    for (int t = 0; t < 4; ++t) {
+      const float* b = qbv[t];
+      store2(stage + p * LDO + 16 * t + 4 * g, packF16(acc[t][0] + b[0], acc[t][1] + b[1]),
+             packF16(acc[t][2] + b[2], acc[t][3] + b[3]));
+    }
+    waveLdsBarrier();
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int r = 8 * h + (lane >> 3), c = 8 * (lane & 7);
+      uint32_t v[4];
+      __builtin_memcpy(v, __builtin_assume_aligned(stage + r * LDO + c, 16), sizeof(v));
+      const unsigned q = qb0 + r;
+      if (q >= go.wlo && q - go.wlo < go.wRows)
+        __builtin_memcpy(__builtin_assume_aligned(go.out + (size_t)(q - go.wlo) * GRID_NQ + 64 * wave + c, 16), v, sizeof(v));
     }
   }
   if (biasHere) {
@@ -398,11 +423,13 @@ __device__ __forceinline__ void gridBlock(const half8v (&w)[TILES][KB], const fl
 template <class PT>
 __global__ void __launch_bounds__(THREADS) gridInK(const PT* __restrict__ pair, GridRows rm, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const _Float16* __restrict__ packed, GridOut go) {
-  __shared__ alignas(16) _Float16 xs[2][ROWS * LDX];   // (read and written 16 bytes at a time)
-  const unsigned tiles = (rm.rows + ROWS - 1) / ROWS;
+  __shared__ alignas(16) _Float16 xs[2][GRID_ROWS * LDX];   // (read and written 16 bytes at a time)
+  __shared__ alignas(16) _Float16 ostage[WAVES][16 * LDO];
+  const unsigned tiles = (rm.rows + GRID_ROWS - 1) / GRID_ROWS;
   // tiles of rows this call does nothing for beyond the LayerNorm: none have q/k/v/gate (outside the window) and there
   // is no bias to make; skipped (the window is whole tiles' range [first, last))
-  const unsigned first = go.bias ? 0 : go.wlo / ROWS, last = go.bias ? tiles : (go.wlo + go.wRows + ROWS - 1) / ROWS;
+  const unsigned first = go.bias ? 0 : go.wlo / GRID_ROWS;
+  const unsigned last = go.bias ? tiles : (go.wlo + go.wRows + GRID_ROWS - 1) / GRID_ROWS;
   half8v w[TILES][KB];
   loadWeights(packed, w);
   float qbv[4][4] = {};
@@ -416,16 +443,16 @@ __global__ void __launch_bounds__(THREADS) gridInK(const PT* __restrict__ pair, 
   }
   LnParams ln;
   ln.load(lnScale, lnOffset);
-  TileRows<PT, GridRows> rows;
+  TileRows<PT, GridRows, GRID_ROWS> rows;
   unsigned tile = first + blockIdx.x;
-  if (tile < last) rows.load(pair, rm, tile * ROWS);
+  if (tile < last) rows.load(pair, rm, tile * GRID_ROWS);
   for (int buf = 0; tile < last; tile += gridDim.x, buf ^= 1) {
-    const unsigned q0 = tile * ROWS;
+    const unsigned q0 = tile * GRID_ROWS;
     rows.normalize(ln, nullptr, rm, q0, xs[buf], nullptr);
-    if (tile + gridDim.x < last) rows.load(pair, rm, (tile + gridDim.x) * ROWS);
+    if (tile + gridDim.x < last) rows.load(pair, rm, (tile + gridDim.x) * GRID_ROWS);
     __syncthreads();
 #pragma unroll 1
-    for (int rb = 0; rb < ROW_BLOCKS && q0 + 16 * rb < rm.rows; ++rb) gridBlock(w, qbv, xs[buf], rb, q0, rm, go);
+    for (int rb = 0; rb < GRID_ROW_BLOCKS && q0 + 16 * rb < rm.rows; ++rb) gridBlock(w, qbv, xs[buf], rb, q0, rm, go, ostage[threadIdx.x / WAVE]);
   }
 }
 
@@ -654,8 +681,8 @@ inline bool triInRun(const float* pair, bool pairBf16, const float* mask, const 
 inline bool gridInRun(const float* pair, bool pairBf16, const float* mask, const float* lnScale, const float* lnOffset,
                       const half* wq, const float* gateBias, half* out, int n, size_t q0, size_t rows, bool tr,
                       const half* wb, half* bias, int heads, int stride, bool swap, size_t wlo, size_t whi) {
-  if (mask || n <= 0 || (size_t)n * n + ROWS > INT_MAX || q0 + rows > (size_t)n * n ||
-      (bias && (!wb || heads < 1 || heads > GRID_NB)))
+  if (mask || n <= 0 || (size_t)n * n + GRID_ROWS > INT_MAX || q0 + rows > (size_t)n * n ||
+      (bias && (!wb || heads < 1 || heads > GRID_NB)) || reinterpret_cast<uintptr_t>(out) % 16)
     return false;
   if (rows == 0) return true;
   const size_t wEnd = std::min(whi, rows);
@@ -664,8 +691,8 @@ inline bool gridInRun(const float* pair, bool pairBf16, const float* mask, const
   const GridRows rm{n, (unsigned)q0, (unsigned)rows, tr};
   const GridOut go{reinterpret_cast<_Float16*>(out), gateBias, (unsigned)wlo, (unsigned)(wEnd - wlo),
                    reinterpret_cast<_Float16*>(bias), heads, stride, swap};
-  const unsigned tiles = bias ? (unsigned)((rows + ROWS - 1) / ROWS)
-                              : (unsigned)((wEnd + ROWS - 1) / ROWS - wlo / ROWS);
+  const unsigned tiles = bias ? (unsigned)((rows + GRID_ROWS - 1) / GRID_ROWS)
+                              : (unsigned)((wEnd + GRID_ROWS - 1) / GRID_ROWS - wlo / GRID_ROWS);
   if (tiles == 0) return true;
 #if LF_MFMATRI_BUILT
   static const unsigned slots = residentGroups(gridInK<__hip_bfloat16>);
