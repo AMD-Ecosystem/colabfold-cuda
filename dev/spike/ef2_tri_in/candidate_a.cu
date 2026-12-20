@@ -12,9 +12,9 @@ void triIn256Candidate(const TriIn256Args& a) {
     HK(hipMalloc(&xn, need * sizeof(half)));
     have = need;
   }
-  if (a.C != mfma256::C || !mfma256::triInRun(a.pair, a.mask, a.lnScale, a.lnOffset, a.wpg, a.wg, a.a, a.b, a.t2, xn, a.n,
+  if (a.stream != STREAM || a.C != mfma256::C || !mfma256::triInRun(a.pair, a.mask, a.lnScale, a.lnOffset, a.wpg, a.wg, a.a, a.b, a.t2, xn, a.n,
                                               a.np, a.cs)) {
-    fprintf(stderr, "candidate_a: sizes outside the kernel's range\n");
+    fprintf(stderr, "candidate_a: not on STREAM, or sizes, alignment or device outside the kernel's range\n");
     exit(1);
   }
 }

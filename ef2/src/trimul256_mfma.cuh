@@ -28,6 +28,7 @@
 #pragma once
 #if defined(__HIP__)
 #include <climits>
+#include <cstring>
 #include <cstdint>
 #include <map>
 
@@ -67,6 +68,7 @@ constexpr int OUT_PACKED = WAVES * OUT_TILES * KB * FRAG;
 constexpr int LN_LANES = 16;             // lanes a row in the LayerNorms, 16 channels each
 constexpr int LN_THREADS = 256;
 constexpr int LN_ROWS = LN_THREADS / LN_LANES;
+constexpr unsigned LN_MAX_GROUPS = 1u << 20;   // (lnK's grid; past it the workgroups stride)
 constexpr int OUT_ROWS = 32;             // the output stage's rows a tile (its LDS within a gfx942 workgroup's 64 KiB)
 constexpr int LDR = C + 16;              // a product row in LDS, f32 words (16 rows a wave's LN reads, on distinct banks)
 constexpr int LDX = C + 8;               // an LN'd row in LDS, halves
@@ -108,17 +110,18 @@ __device__ __forceinline__ f4v step(h8v a, h8v b, f4v c) {
 //   input:  channel group cg's tile t (index 5 cg + t), channel ch = 16 cg + p: t = 0, 1 the projection's a and b
 //           columns (Wpg [C][4C]: 2ch, 2ch + 1), 2, 3 their gates' (2C + 2ch, 2C + 2ch + 1), 4 Wg's ([C][C]) column ch;
 //   output: tile 2w + t, Wout's ([C][C]) column 32w + 16t + p.
-__global__ void packInK(const _Float16* __restrict__ wpg, const _Float16* __restrict__ wg, _Float16* __restrict__ packed) {
+__global__ void packInK(const half* __restrict__ wpg, const half* __restrict__ wg, _Float16* __restrict__ packed) {
   for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < IN_PACKED; e += gridDim.x * blockDim.x) {
     const int s = e % 8, lane = e / 8 % WAVE, f = e / FRAG, kb = f % KB, t = f / KB % IN_TILES, cg = f / KB / IN_TILES;
     const int k = 32 * kb + 8 * (lane >> 4) + s, ch = 16 * cg + (lane & 15);
-    packed[e] = t == 4 ? wg[(size_t)k * C + ch] : wpg[(size_t)k * 4 * C + (t >> 1) * 2 * C + 2 * ch + (t & 1)];
+    const half* src = t == 4 ? wg + (size_t)k * C + ch : wpg + (size_t)k * 4 * C + (t >> 1) * 2 * C + 2 * ch + (t & 1);
+    __builtin_memcpy(packed + e, src, sizeof(half));
   }
 }
-__global__ void packOutK(const _Float16* __restrict__ wout, _Float16* __restrict__ packed) {
+__global__ void packOutK(const half* __restrict__ wout, _Float16* __restrict__ packed) {
   for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < OUT_PACKED; e += gridDim.x * blockDim.x) {
     const int s = e % 8, lane = e / 8 % WAVE, f = e / FRAG, kb = f % KB, tile = f / KB;
-    packed[e] = wout[(size_t)(32 * kb + 8 * (lane >> 4) + s) * C + 16 * tile + (lane & 15)];
+    __builtin_memcpy(packed + e, wout + (size_t)(32 * kb + 8 * (lane >> 4) + s) * C + 16 * tile + (lane & 15), sizeof(half));
   }
 }
 
@@ -173,24 +176,28 @@ __device__ __forceinline__ h8v load8h(const _Float16* p) {
 }
 __device__ __forceinline__ float gated(float p, float g, float m) { return m == 0.f ? 0.f : p * sigmoid(g) * m; }
 
-// lnK: row q of the padded plane LayerNorm'd into xn[q] (f16, C wide); a padding row is zeros. LN_LANES lanes a row.
+// lnK: row q of the padded plane LayerNorm'd into xn[q] (f16, C wide); a padding row is zeros. LN_LANES lanes a row,
+// LN_ROWS rows a workgroup a step, the grid striding over the rows.
 __global__ void __launch_bounds__(LN_THREADS) lnK(const float* __restrict__ pair, Plane pl, const float* __restrict__ lnScale,
                                                   const float* __restrict__ lnOffset, _Float16* __restrict__ xn, unsigned rows) {
-  const unsigned q = blockIdx.x * LN_ROWS + threadIdx.x / LN_LANES;
   const int c0 = 16 * (threadIdx.x % LN_LANES);
-  const size_t pr = q < rows ? pl.pairOf(q) : NONE;
-  float v[16] = {};
-  if (pr != NONE) __builtin_memcpy(v, __builtin_assume_aligned(pair + pr * C + c0, 16), sizeof(v));
-  float mean, inv;
-  rowStats(v, mean, inv);   // (every lane: the shuffles want the whole wavefront)
-  if (q >= rows) return;
   float sc[16], of[16];
   __builtin_memcpy(sc, __builtin_assume_aligned(lnScale + c0, 16), sizeof(sc));
   __builtin_memcpy(of, __builtin_assume_aligned(lnOffset + c0, 16), sizeof(of));
-  h8v o[2];
+  for (size_t base = (size_t)blockIdx.x * LN_ROWS; base < rows; base += (size_t)gridDim.x * LN_ROWS) {
+    const size_t q = base + threadIdx.x / LN_LANES;
+    const size_t pr = q < rows ? pl.pairOf((unsigned)q) : NONE;
+    float v[16] = {};
+    if (pr != NONE) __builtin_memcpy(v, __builtin_assume_aligned(pair + pr * C + c0, 16), sizeof(v));
+    float mean, inv;
+    rowStats(v, mean, inv);   // (every lane: the shuffles want the whole wavefront)
+    if (q < rows) {
+      h8v o[2];
 #pragma unroll
-  for (int i = 0; i < 16; ++i) o[i >> 3][i & 7] = pr == NONE ? (_Float16)0.f : (_Float16)((v[i] - mean) * inv * sc[i] + of[i]);
-  __builtin_memcpy(__builtin_assume_aligned(xn + (size_t)q * C + c0, 16), o, sizeof(o));
+      for (int i = 0; i < 16; ++i) o[i >> 3][i & 7] = pr == NONE ? (_Float16)0.f : (_Float16)((v[i] - mean) * inv * sc[i] + of[i]);
+      __builtin_memcpy(__builtin_assume_aligned(xn + q * C + c0, 16), o, sizeof(o));
+    }
+  }
 }
 
 // projK: NW wavefronts a workgroup, GPW channel groups a wavefront; a row's groups are split over SPLIT workgroups
@@ -255,8 +262,10 @@ __global__ void __launch_bounds__(NW * WAVE) projK(const _Float16* __restrict__ 
       store2(b + at, packF16(vb[0], vb[1]), packF16(vb[2], vb[3]));
       store2(t2 + (size_t)(q0 + p) * C + ch0 + 4 * g, packF16(acc[4][0], acc[4][1]), packF16(acc[4][2], acc[4][3]));
     }
+    if (rb + 1 < rb1) {
 #pragma unroll
-    for (int kb = 0; kb < KB; ++kb) x[kb] = nx[kb];
+      for (int kb = 0; kb < KB; ++kb) x[kb] = nx[kb];
+    }
   }
 }
 
@@ -356,9 +365,8 @@ inline const _Float16* packed(const half* w0, const half* w1) {
   auto it = packs.find({w0, w1});
   if (it != packs.end()) return it->second;
   _Float16* out = reinterpret_cast<_Float16*>(poolAllocT<half>(N));
-  const _Float16 *a = reinterpret_cast<const _Float16*>(w0), *b = reinterpret_cast<const _Float16*>(w1);
-  if constexpr (N == IN_PACKED) packInK<<<(N + 255) / 256, 256, 0, STREAM>>>(a, b, out);
-  else packOutK<<<(N + 255) / 256, 256, 0, STREAM>>>(a, out);
+  if constexpr (N == IN_PACKED) packInK<<<(N + 255) / 256, 256, 0, STREAM>>>(w0, w1, out);
+  else packOutK<<<(N + 255) / 256, 256, 0, STREAM>>>(w0, out);
   return packs[{w0, w1}] = out;
 }
 template <class K>
@@ -368,19 +376,32 @@ inline unsigned residentGroups(K kernel, int threads) {
   CK(hipOccupancyMaxActiveBlocksPerMultiprocessor(&perCu, kernel, threads, 0));
   return (unsigned)(std::max(1, perCu) * cus);
 }
+// The devices the kernels are built for (CDNA 2 to 4); elsewhere mma() is a no-op and the launchers refuse
+inline bool deviceOk() {
+  static const bool ok = [] {
+    int d;
+    hipDeviceProp_t p;
+    CK(cudaGetDevice(&d)); CK(hipGetDeviceProperties(&p, d));
+    return !strncmp(p.gcnArchName, "gfx950", 6) || !strncmp(p.gcnArchName, "gfx942", 6) || !strncmp(p.gcnArchName, "gfx90a", 6);
+  }();
+  return ok;
+}
+inline bool aligned(const void* p, size_t to) { return reinterpret_cast<uintptr_t>(p) % to == 0; }
 inline bool planeOk(int n, int np, size_t cs) {
-  return n > 0 && np % 8 == 0 && np >= n && cs == (size_t)np * np && cs <= UINT_MAX;
+  return deviceOk() && n > 0 && np % 8 == 0 && np >= n && cs == (size_t)np * np && cs <= UINT_MAX;
 }
 // The input stage. xn: scratch of cs x C halves (the LN'd rows). False (nothing launched) where the sizes are outside
 // the kernels' range.
 inline bool triInRun(const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* wpg,
                      const half* wg, half* a, half* b, half* t2, half* xn, int n, int np, size_t cs) {
-  if (!planeOk(n, np, cs)) return false;
+  if (!planeOk(n, np, cs) || !aligned(pair, 16) || !aligned(lnScale, 16) || !aligned(lnOffset, 16) || !aligned(xn, 16) ||
+      !aligned(a, 8) || !aligned(b, 8) || !aligned(t2, 8))
+    return false;
   const _Float16* pk = packed<IN_PACKED>(wpg, wg);
   const Plane pl{n, np};
   const unsigned rows = (unsigned)cs, blocks = (unsigned)(cs / 16);
   _Float16* x = reinterpret_cast<_Float16*>(xn);
-  lnK<<<(rows + LN_ROWS - 1) / LN_ROWS, LN_THREADS, 0, STREAM>>>(pair, pl, lnScale, lnOffset, x, rows);
+  lnK<<<std::min((rows + LN_ROWS - 1) / LN_ROWS, LN_MAX_GROUPS), LN_THREADS, 0, STREAM>>>(pair, pl, lnScale, lnOffset, x, rows);
 #ifndef MFMA256_GPW
 #define MFMA256_GPW 2
 #define MFMA256_NW 4
@@ -394,7 +415,7 @@ inline bool triInRun(const float* pair, const float* mask, const float* lnScale,
 }
 inline bool triOutRun(const float* prod, const float* cnScale, const float* cnOffset, const half* wout, const half* t2,
                       float* pair, int n, int np, size_t cs) {
-  if (!planeOk(n, np, cs)) return false;
+  if (!planeOk(n, np, cs) || !aligned(prod, 16) || !aligned(t2, 8) || !aligned(pair, 16)) return false;
   const _Float16* pk = packed<OUT_PACKED>(wout, wout);
   const Plane pl{n, np};
   const unsigned tiles = (unsigned)(cs / OUT_ROWS);

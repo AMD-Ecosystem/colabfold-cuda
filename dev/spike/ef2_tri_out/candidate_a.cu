@@ -3,8 +3,8 @@
 #include "tri_out256.h"
 
 void triOut256Candidate(const TriOut256Args& a) {
-  if (a.C != mfma256::C || !mfma256::triOutRun(a.prod, a.cnScale, a.cnOffset, a.wout, a.t2, a.pair, a.n, a.np, a.cs)) {
-    fprintf(stderr, "candidate_a: sizes outside the kernel's range\n");
+  if (a.stream != STREAM || a.C != mfma256::C || !mfma256::triOutRun(a.prod, a.cnScale, a.cnOffset, a.wout, a.t2, a.pair, a.n, a.np, a.cs)) {
+    fprintf(stderr, "candidate_a: not on STREAM, or sizes, alignment or device outside the kernel's range\n");
     exit(1);
   }
 }
