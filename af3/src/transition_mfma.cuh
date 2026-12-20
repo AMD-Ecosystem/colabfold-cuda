@@ -462,8 +462,11 @@ inline bool transitionRun(float* x, size_t rows, int Cin, int I, const float* ln
   return true;
 }
 
-// Measured on an MI355X at 816 residues (f32 pair): see the spike's results
-using ReluTransitionConfig = ReluConfig<4, 2>;
+// Measured on an MI355X at 816 residues (665,856 rows, f32 pair): 4 x 1 row blocks 0.386 ms; 16 x 1 1.01 times that,
+// 8 x 1 1.05, 2 x 1 1.19, 4 x 2 1.33, 2 x 2 1.58. 144 VGPRs, three wavefronts a SIMD. Accumulating Y^T through C took
+// 0.94 times the time with the same error to four digits on every input checked; from zero is kept, as the safer
+// rounding.
+using ReluTransitionConfig = ReluConfig<4, 1>;
 constexpr bool RELU_Y_FROM_ZERO = true;
 // fusedTransitionRaw<true>'s AF2 form (C 128, ReLU with biases b1 [I] and b2 [C]) on the matrix cores; false where it
 // does not apply
