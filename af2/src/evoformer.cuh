@@ -1618,6 +1618,126 @@ inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, 
   );
   releaseScratch({ "trib." });
 }
+// Development hook for dev/spike/af2_trimul and dev/spike/af2_grid: CF_DUMP_AF2TRI=DIR logs every 128-channel fused
+// triangle multiplication call to stderr and writes the inputs of calls CF_DUMP_AF2TRI_AT and the one after it (counted
+// from 0) to DIR/call<k>/, both stages'; CF_DUMP_AF2GRID=DIR does the same for the one-pass triangle attention's input
+// and output projections (CF_DUMP_AF2GRID_AT). The process exits once every requested dump is written. Without the
+// variables the code path is unchanged.
+struct Af2Dump {
+  const char* dir;
+  int at, call = -1;
+  bool done = false;
+  Af2Dump(const char* dirVar, const char* atVar)
+      : dir(getenv(dirVar)), at(getenv(atVar) ? atoi(getenv(atVar)) : 0) {}
+  bool active() const { return dir && call >= at && call <= at + 1; }
+  std::string out() const { return std::string(dir) + "/call" + std::to_string(call); }
+  void begin() const {
+    CK(cudaStreamSynchronize(STREAM));
+    if (PAIR16) { fprintf(stderr, "af2 dump: a bf16 pair is not supported\n"); lfExit(1); }
+    if (mkdir(out().c_str(), 0755) != 0 && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", out().c_str()); lfExit(1); }
+  }
+  void put(const std::string& name, const void* p, size_t bytes) const {
+    FILE* f = fopen((out() + "/" + name).c_str(), "wb");
+    if (!f || fwrite(p, 1, bytes, f) != bytes || fclose(f) != 0) { fprintf(stderr, "cannot write %s/%s\n", out().c_str(), name.c_str()); lfExit(1); }
+  }
+  void putDev(const std::string& name, const void* d, size_t bytes) const {
+    std::vector<char> h(bytes);
+    CK(cudaMemcpy(h.data(), d, bytes, cudaMemcpyDeviceToHost));
+    put(name, h.data(), bytes);
+  }
+  void putText(const std::string& name, const std::string& s) const { put(name, s.data(), s.size()); }
+};
+inline Af2Dump& af2TriDump() { static Af2Dump d("CF_DUMP_AF2TRI", "CF_DUMP_AF2TRI_AT"); return d; }
+inline Af2Dump& af2GridDump() { static Af2Dump d("CF_DUMP_AF2GRID", "CF_DUMP_AF2GRID_AT"); return d; }
+// a dump finished its second call: exit once no other requested dump is still to come
+inline void af2DumpFinished(Af2Dump& d) {
+  fprintf(stderr, "dumped %s\n", d.out().c_str());
+  if (d.call != d.at + 1) return;
+  d.done = true;
+  const Af2Dump& t = af2TriDump(); const Af2Dump& g = af2GridDump();
+  if ((!t.dir || t.done) && (!g.dir || g.done)) { fflush(stdout); fflush(stderr); _exit(0); }
+}
+// the triangle multiplication's input stage: pair [n n][C] f32, mask [n n] (where given), the LayerNorm, the interleaved
+// projection | gate weight [C][4C] f16, the gating linear [C][C] f16 and the five biases [5C] f32 (triFusedWeights)
+inline void af2DumpTriIn(const float* pair, const float* mask, const float* lnS, const float* lnO, const half* wpg,
+                         const half* wg, const float* bias, const float* dst, int n, bool outgoing, const std::string& T) {
+  Af2Dump& d = af2TriDump();
+  if (!d.dir) return;
+  ++d.call;
+  fprintf(stderr, "af2tri call %d: %s n %d mask %s\n", d.call, T.c_str(), n, mask ? "yes" : "no");
+  if (!d.active()) return;
+  constexpr int C = 128;
+  const size_t pairs = (size_t)n * n;
+  d.begin();
+  d.putDev("pair.f32", pair, pairs * C * 4);
+  if (dst != pair) d.putDev("dst.f32", dst, pairs * C * 4);
+  if (mask) d.putDev("mask.f32", mask, pairs * 4);
+  d.putDev("ln_scale.f32", lnS, C * 4);
+  d.putDev("ln_offset.f32", lnO, C * 4);
+  d.putDev("wpg.f16", wpg, (size_t)C * 4 * C * 2);
+  d.putDev("wg.f16", wg, (size_t)C * C * 2);
+  d.putDev("bias.f32", bias, (size_t)5 * C * 4);
+  d.putText("meta.txt", std::to_string(n) + " " + std::to_string(C) + " f32 " + (outgoing ? "outgoing" : "incoming") +
+                            (mask ? " mask" : " nomask") + (dst != pair ? " dst" : " inplace") + "\n");
+}
+// ...and its output stage: the contraction's product [C][np np] bf16 (written unpadded, [C][n n]), t2 [np np][C] f16
+// (unpadded, [n n][C]), the centre norm, the output projection [C][C] f16 and its bias [C] f32
+inline void af2DumpTriOut(const __nv_bfloat16* prod, const half* t2, const float* cnS, const float* cnO, const half* wout,
+                          const float* ob, int n, int np) {
+  Af2Dump& d = af2TriDump();
+  if (!d.active()) return;
+  constexpr int C = 128;
+  const size_t cs = (size_t)np * np;
+  CK(cudaStreamSynchronize(STREAM));
+  std::vector<__nv_bfloat16> p((size_t)C * n * n);
+  for (int c = 0; c < C; ++c)
+    CK(cudaMemcpy2D(p.data() + (size_t)c * n * n, (size_t)n * 2, prod + (size_t)c * cs, (size_t)np * 2, (size_t)n * 2, n,
+                    cudaMemcpyDeviceToHost));
+  d.put("prod.bf16", p.data(), p.size() * 2);
+  std::vector<half> t((size_t)n * n * C);
+  CK(cudaMemcpy2D(t.data(), (size_t)n * C * 2, t2, (size_t)np * C * 2, (size_t)n * C * 2, n, cudaMemcpyDeviceToHost));
+  d.put("t2.f16", t.data(), t.size() * 2);
+  d.putDev("cn_scale.f32", cnS, C * 4);
+  d.putDev("cn_offset.f32", cnO, C * 4);
+  d.putDev("wout.f16", wout, (size_t)C * C * 2);
+  d.putDev("out_bias.f32", ob, C * 4);
+  af2DumpFinished(d);
+}
+// the triangle attention's input projection: pair, the query norm, q/k/v/gate [C][4 Wp] f16 with its bias [4 Wp] f32
+// (zero but for the gate's), the pair-bias projection [C][16] f16 (heads padded to 16), heads, the bias's row stride
+inline void af2DumpGridIn(const float* pair, const float* lnS, const float* lnO, const half* wq, const float* qb,
+                          const half* wb, const float* dst, int n, int heads, int Wp, int stride, bool tr) {
+  Af2Dump& d = af2GridDump();
+  if (!d.dir) return;
+  ++d.call;
+  fprintf(stderr, "af2grid call %d: n %d heads %d Wp %d %s\n", d.call, n, heads, Wp, tr ? "ending" : "starting");
+  if (!d.active()) return;
+  constexpr int C = 128;
+  const size_t pairs = (size_t)n * n;
+  d.begin();
+  d.putDev("pair.f32", pair, pairs * C * 4);
+  if (dst != pair) d.putDev("dst.f32", dst, pairs * C * 4);
+  d.putDev("ln_scale.f32", lnS, C * 4);
+  d.putDev("ln_offset.f32", lnO, C * 4);
+  d.putDev("wq.f16", wq, (size_t)C * 4 * Wp * 2);
+  d.putDev("qb.f32", qb, (size_t)4 * Wp * 4);
+  d.putDev("wb.f16", wb, (size_t)C * 16 * 2);
+  d.putText("meta.txt", std::to_string(n) + " " + std::to_string(C) + " f32 " + std::to_string(heads) + " " +
+                            std::to_string(Wp) + " " + std::to_string(stride) + " " + (tr ? "ending" : "starting") +
+                            (dst != pair ? " dst" : " inplace") + "\n");
+}
+// ...and its output projection: the attention's output [n n][Wp] f16, the projection [Wp][C] f16 and its bias [C]
+inline void af2DumpGridOut(const half* o, const half* wout, const float* ob, int n, int Wp, bool viaGridOut) {
+  Af2Dump& d = af2GridDump();
+  if (!d.active()) return;
+  constexpr int C = 128;
+  CK(cudaStreamSynchronize(STREAM));
+  d.putDev("o.f16", o, (size_t)n * n * Wp * 2);
+  d.putDev("wout.f16", wout, (size_t)Wp * C * 2);
+  d.putDev("out_bias.f32", ob, C * 4);
+  d.putText("out_meta.txt", std::string(viaGridOut ? "gridOut" : "gemm") + "\n");
+  af2DumpFinished(d);
+}
 // the triangle's whole-form buffers (both precisions'): what a pass already holds counts toward its room
 #define TRI_FAST_HELD { "ftri.a8", "ftri.b8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf" }
 inline void triangleMultiplication(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
@@ -1722,11 +1842,15 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     TriFused w = triFusedWeights(T, blk, C);
     __nv_bfloat16* a = scratch<__nv_bfloat16>("ftri.abf", plane * C); __nv_bfloat16* b = scratch<__nv_bfloat16>("ftri.bbf", plane * C);
     half* t2 = scratch<half>("ftri.t2", plane * C);
+    af2DumpTriIn(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wpg,
+                 PH(T + "/gating_linear/weights", blk), w.bias, dst, L, outgoing, T);
     if (!triInSets(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wt, a, b, t2, L, Lp, plane, w.bias))
       triInRaw<__nv_bfloat16, true>(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk),
                                     w.wpg, PH(T + "/gating_linear/weights", blk), w.bias, a, b, t2, L, Lp, plane);
     __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.pbf", plane * C);
     triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod);
+    af2DumpTriOut(prod, t2, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                  PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), L, Lp);
     if (!triOutSets(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
                     PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, dst, L, Lp, plane))
       triOutRaw<__nv_bfloat16, true>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
@@ -1950,6 +2074,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", pairs * 2 * Wp) : nullptr;
     // (sm_12x: V written straight into flash8's transposed form, no fp8VtK pass - the same bytes)
     uint8_t* vt8 = f8 && ccMajor() == 12 ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
+    if (C == 128 && !f8) af2DumpGridIn(pair, lnS, lnO, w.qkvg, w.qkvgBias, Wb, dst, L, H, Wp, stride, tr);
     if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, vt8, C, 4 * Wp))
       if (!gridInSets(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, pairs, tr, Wb, bias, H, stride, kv8, C, 4 * Wp, tr))
         gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12, vt8);
@@ -1961,6 +2086,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     // (an f32 pair on sm_12x too: there cuBLASLt runs that GEMM's bias-and-accumulate epilogue as a second kernel over the
     // pair - on Colab's RTX PRO 6000 54 calls of cublasLt's globalKernel a 2,500-residue pass, and timing its other
     // candidates found none without it)
+    if (C == 128 && !f8) af2DumpGridOut(o, w.out, ob, L, Wp, !(!tr && !PAIR16 && ccMajor() != 12));
     if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, dst, false, pairs, Wp, C, ob, false, 1.f);
     else gridOutRaw<C>(o, w.out, ob, dst, L, 0, pairs, tr, true, true);
     return;
