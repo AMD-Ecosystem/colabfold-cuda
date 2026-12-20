@@ -623,7 +623,7 @@ inline void triangleBlockedFusedAs(float* pair, const float* mask, int L, int C,
   releaseScratch({ "trib." });
 }
 inline void triangleBlockedFusedEf2(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
-  if (fp8Tensor()) { triangleBlockedTNEf2(pair, mask, L, C, Tn, outgoing); return; }
+  if (fp8Mma()) { triangleBlockedTNEf2(pair, mask, L, C, Tn, outgoing); return; }
   if (bf16Mma()) triangleBlockedFusedAs<__nv_bfloat16, __nv_bfloat16>(pair, mask, L, C, Tn, outgoing);
   else triangleBlockedFusedAs<half, float>(pair, mask, L, C, Tn, outgoing);
 }
