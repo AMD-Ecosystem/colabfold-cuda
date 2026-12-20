@@ -71,7 +71,17 @@ __global__ void addK(T* x, const T* update, const unsigned char* keep, size_t n,
       a.v[j] = __hadd(a.v[j], __hmul_rn(u.v[j], half(scale)));
     } else {
       float x0 = float(a.v[j]), v = float(u.v[j]);
+#if defined(__HIP__)
+      if (fast) {
+        a.v[j] = T(fmaf(scale, v, x0));
+      } else {
+        // (HIP's __fmul_rn is a plain multiply, which contraction would fuse into the add)
+#pragma clang fp contract(off)
+        a.v[j] = T(x0 + scale * v);
+      }
+#else
       a.v[j] = T(fast ? fmaf(scale, v, x0) : x0 + __fmul_rn(scale, v));
+#endif
     }
   }
   *reinterpret_cast<Four<T>*>(x + i) = a;
