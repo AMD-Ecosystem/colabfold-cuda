@@ -80,8 +80,8 @@ bash build.sh bioemu2 rfd4p msap    # the others, by name, when you want them
   wheels into a virtual environment (`pip install --index-url https://stable.repo.amd.com/rocm/whl-next/
   "rocm[libraries,devel]"`, then `rocm-sdk init`) so that `hipcc` is on the PATH, and run `bash build.sh`: with
   `hipcc` and no `nvcc` it compiles for the GPU `offload-arch` reports (`--archs="gfx942 gfx1100"` names others,
-  `--rocm-path=<dir>` a ROCm elsewhere). `cf-ef2` runs its f16 path there: its bf16 pair and FP8 forms are NVIDIA's
-  for now. On MI300 (gfx942), MI350 (gfx950) and RDNA4 (gfx12) GPUs the default takes the FP8 matrix products
+  `--rocm-path=<dir>` a ROCm elsewhere). `cf-ef2` takes its f16 matrix products there (where the card is short of
+  memory for the fold, the pair is still held in bf16); its bf16 and FP8 matrix-product forms are NVIDIA's for now. On MI300 (gfx942), MI350 (gfx950) and RDNA4 (gfx12) GPUs the default takes the FP8 matrix products
   that run through hipBLASLt (`--no-fp8` turns them off); the hand-written FP8 kernels are not available there yet.
   On MI350 (gfx950) the triangle attention runs on a kernel written for the matrix cores' own layouts, in about a
   tenth of the generic kernel's time on an MI355X; `--no-mfma-attn` keeps the generic kernel. So does `cf-af3`'s pair
