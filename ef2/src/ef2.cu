@@ -131,10 +131,6 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       fprintf(stderr, "--msa-max-depth and --msa-column-mask-rate require a model with an MSA encoder\n");
       return 1;
     }
-    if (opts.lmDropout >= 0 && !parcaeRecycle()) {
-      fprintf(stderr, "--lm-dropout requires a released model with the language-model recycle\n");
-      return 1;
-    }
   }
   if (opts.lmDropout < 0) opts.lmDropout = EF2_FOLD_LM_DROPOUT;
   // --samples=N: N diffusion samples from the one trunk. Sample k is the sampler from seed + (k << 32), so sample 0 is
@@ -253,6 +249,9 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   //  z_init - 37.6 GB at 3,500 tokens - and so judged its paths by 50 GB of room where the same fold run alone had 88)
   const bool shortHere = shortPair((size_t)T * T, e.pair);
   const bool streamZ = !check && (split || (!parcae && shortHere));
+  // the experimental models' one language-model dropout of the fold (trunk.cuh, zInitLmDropout); set every fold, a
+  // served process's folds of either tier included
+  ZINIT_LM_DROPOUT = parcae || check ? 0.f : (float)opts.lmDropout; ZINIT_LM_SEED = seed;
   float* lmZ = streamZ ? nullptr : dalloc((size_t)T * T * e.pair);
   auto t0 = std::chrono::steady_clock::now();
   const bool towerCodes = towerResident("blocks/0/fc2/weights");   // (the tower held as int8 codes, as the blob stores it)
@@ -339,6 +338,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     CK(cudaStreamSynchronize(STREAM));
   } else {
     zi = dalloc((size_t)T * T * C);
+    if (!parcae) zInitLmDropout(lmZ, (size_t)T * T * C, 0);
     zInit(T, C, sInputs, Si, parcae ? nullptr : lmZ, zi, check);
     if (hasMsaEncoder()) {            // the full ESMFold2: the alignment's encoder over z_init, which it replaces
       auto m0 = std::chrono::steady_clock::now();
@@ -687,16 +687,15 @@ static bool samplesFlag(const char* v, int& n) {
   n = (int)k; return true;
 }
 static int foldMain(int argc, char** argv) {
-  if (argc < 2) { fprintf(stderr, "usage: ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--exact]\n"); return 1; }
+  if (argc < 2) { fprintf(stderr, "usage: ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb]\n"); return 1; }
   InferenceOptions options;
   // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (af3's common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
   bool savePlm = false;
   std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0; bool defaults = false; bool seedGiven = false; int samples = 1;
-  // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
-  { bool ex = false, fa = false;
-    for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
-    if (ex && fa) { fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1; }
+  // one precision path; --f32 is the float32 reference path the oracles hold to 1e-6, for the gates
+  { bool ex = false;   // (--f32: the float32 reference path; processSettings turns --exact into it and drops --fast)
+    for (int i = 2; i < argc; ++i) ex |= !strcmp(argv[i], "--f32");
     FAST = !ex; }
   for (int i = 2; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;   // af3-any-model's esmfold2/, or a float32 export
@@ -706,7 +705,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
     else if (!strcmp(argv[i], "--embeddings-only")) saveEmbeddings = embeddingsOnly = true;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
-    else if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact")) {}   // (above)
+    else if (!strcmp(argv[i], "--f32")) {}   // (above)
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;     // start up while the input is still being exported
     else if (!strcmp(argv[i], "--wait-input=0")) waitInput = waitForever = true;   // ...with no timeout (the standalone mode: its own featuriser)
     else if (!strncmp(argv[i], "--warm=", 7)) warmShape = argv[i] + 7;    // T,A: fold a synthetic input of that size meanwhile
@@ -864,13 +863,7 @@ static int foldMain(int argc, char** argv) {
         else if (inputsWindowFlag(f.c_str())) {}
         else if (msaDrawFlag(f.c_str())) {}
         else if (f == "--profile") j.profile = true;
-        else if (f == "--fast" || f == "--exact") {
-          if ((f == "--exact") == FAST) {
-            fprintf(stderr, "%s: this server folds on the %s path - start one with%s --exact for this fold\n", f.c_str(),
-                    FAST ? "fast" : "float32 (--exact)", FAST ? "" : "out");
-            return 1;
-          }
-        }
+        else if (int p = jobPrecisionFlag(f, !FAST)) { if (p < 0) return 1; }   // (--f32 as the server's; common.cuh)
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, --steps, --samples, "
                           "--passes, --defaults, --msa-draw, inference and sampler options, --frames, --inputs-window, --profile); the rest are the server's, given "
@@ -881,7 +874,7 @@ static int foldMain(int argc, char** argv) {
       if (jobDefaults && !jobPasses) j.passes = RUN_DEFAULT_PASSES;
       if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
-      M.load(input);
+      M.load(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)
       size_t inputBytes = 0;
       for (size_t i = seg; i < M.segs.size(); ++i) inputBytes += M.segs[i].deviceBytes;
       const size_t limit = residentRoom > inputBytes ? residentRoom - inputBytes : 1;
@@ -900,7 +893,7 @@ static int foldMain(int argc, char** argv) {
       usleep(1000);
     }
   }
-  M.load(argv[1]);
+  M.load(argv[1]); loadChainNames(argv[1]);   // (the job's chain ids, which the output files name chains by: structure.h)
   if (!oracle.empty()) M.load(oracle);
   printf("loaded in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count());
   int rc = foldInput(o, false);
