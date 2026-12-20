@@ -34,6 +34,7 @@
 #define CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET
 #define CUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
 #define CUBLAS_COMPUTE_32F_FAST_TF32 HIPBLAS_COMPUTE_32F    // (hipBLAS exposes no TF32 mode: f32, slower and more accurate)
+#define CUBLAS_COMPUTE_32F_FAST_16F HIPBLAS_COMPUTE_32F     // (the same: an f32 GEMM stays f32)
 #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
 #define CUBLAS_GEMM_DEFAULT_TENSOR_OP HIPBLAS_GEMM_DEFAULT
 #define CUBLAS_OP_N HIPBLAS_OP_N
@@ -48,6 +49,8 @@
 #define cublasCreate lfBlasCreate
 #define cublasDestroy lfBlasDestroy
 #define cublasGemmEx lfBlasGemmEx
+#define cublasComputeType_t hipblasComputeType_t
+#define cublasGemmBatchedEx lfBlasGemmBatchedEx
 #define cublasGemmStridedBatchedEx lfBlasGemmStridedBatchedEx
 #define cublasHandle_t hipblasHandle_t
 #define cublasLtCreate hipblasLtCreate
@@ -140,6 +143,7 @@
 #define cudaMemPoolTrimTo hipMemPoolTrimTo
 #define cudaMemPool_t hipMemPool_t
 #define cudaMemcpy hipMemcpy
+#define cudaMemcpy2D hipMemcpy2D
 #define cudaMemcpy2DAsync hipMemcpy2DAsync
 #define cudaMemcpyAsync hipMemcpyAsync
 #define cudaMemcpyDefault hipMemcpyDefault
@@ -319,6 +323,14 @@ template <class... A> inline hipblasStatus_t lfBlasGemmEx(hipblasHandle_t h, hip
                                                            hipDataType at, A... rest) {
   return hipblasGemmEx(at == HIP_R_32F ? lfBlasF32(h) : h, ta, tb, m, n, k, alpha, a, at, rest...);
 }
+// (hipBLAS takes the batch's pointer arrays as const void*[] and void*[], cuBLAS as const void* const[] and void* const[])
+inline hipblasStatus_t lfBlasGemmBatchedEx(hipblasHandle_t h, hipblasOperation_t ta, hipblasOperation_t tb, int m, int n, int k,
+                                           const void* alpha, const void* const* a, hipDataType at, int lda,
+                                           const void* const* b, hipDataType bt, int ldb, const void* beta, void* const* c,
+                                           hipDataType ct, int ldc, int batch, hipblasComputeType_t compute, hipblasGemmAlgo_t algo) {
+  return hipblasGemmBatchedEx(at == HIP_R_32F ? lfBlasF32(h) : h, ta, tb, m, n, k, alpha, const_cast<const void**>(a), at, lda,
+                              const_cast<const void**>(b), bt, ldb, beta, const_cast<void**>(c), ct, ldc, batch, compute, algo);
+}
 template <class... A> inline hipblasStatus_t lfBlasGemmStridedBatchedEx(hipblasHandle_t h, hipblasOperation_t ta,
                                                                          hipblasOperation_t tb, int m, int n, int k,
                                                                          const void* alpha, const void* a, hipDataType at,
@@ -373,6 +385,7 @@ __device__ inline __half2 __hmax2(__half2 a, __half2 b) { return __halves2half2(
 __device__ inline __hip_bfloat16 __ldg(const __hip_bfloat16* p) { return *p; }
 __device__ inline void __nanosleep(unsigned int) { __builtin_amdgcn_s_sleep(1); }
 #define __trap __builtin_trap
+#define __float2bfloat16_rn __float2bfloat16   // (HIP's conversion rounds to nearest even)
 
 // ---------------------------------------------------------------- warps
 // This code's warp is 32 lanes throughout (lane = threadIdx.x & 31, warp = threadIdx.x >> 5), and every warp-wide call

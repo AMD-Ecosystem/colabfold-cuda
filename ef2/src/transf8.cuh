@@ -24,7 +24,7 @@ constexpr bool BUILT = true;
 constexpr bool BUILT = false;
 #endif
 __device__ __forceinline__ void mma8(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && defined(__CUDACC_VER_MAJOR__) && \
+#if defined(LF_CUDA_ARCH) && LF_CUDA_ARCH >= 890 && defined(__CUDACC_VER_MAJOR__) && \
     (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 4))
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -46,9 +46,9 @@ template <class PT>
 __global__ void __launch_bounds__(WARPS * 32, 2)
 transitionUpF8K(const float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
                 const __nv_fp8_e4m3* __restrict__ W1f8, float invS, __nv_fp8_e4m3* __restrict__ gated, size_t rows, int I) {
-  extern __shared__ __align__(16) unsigned char smem[];
-  unsigned char* stages = smem;
-  half* Xs = (half*)(smem + STAGE);
+  extern __shared__ __align__(16) unsigned char shm[];
+  unsigned char* stages = shm;
+  half* Xs = (half*)(shm + STAGE);
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   const size_t row0 = (size_t)blockIdx.x * R;
   const int chunks = I / NC;
@@ -104,7 +104,7 @@ transitionUpF8K(const float* __restrict__ x, const float* __restrict__ lnScale, 
       }
     }
     // the chunk's gated 16 x NC tile through the warp's staging, then one 16-byte store a lane (rows of NC bytes)
-    unsigned char* Os = smem + 2 * STAGE + (size_t)warp * 16 * LDO;
+    unsigned char* Os = shm + 2 * STAGE + (size_t)warp * 16 * LDO;
 #pragma unroll
     for (int nt = 0; nt < NC / 8; ++nt) {
       auto gate = [&](int e) { float va = ha[nt][e] * invS, vb = hb[nt][e] * invS; return va * sigmH(va) * vb; };
