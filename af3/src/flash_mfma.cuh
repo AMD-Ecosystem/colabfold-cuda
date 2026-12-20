@@ -423,6 +423,249 @@ __global__ void __launch_bounds__(C::THREADS) gridK(const _Float16* __restrict__
   }
 }
 
+// The 32-wide grid attention with its wavefronts specialised: of each pair of wavefronts sharing 16 QBLOCKS queries,
+// the score wavefront computes the scores and the online softmax (the VALU work) and the accumulating one P V and the
+// row sums (most of the MFMA work), so that the two run on a SIMD at the same time instead of in turn. Only P (f16)
+// and the rescaling factors cross between them, through LDS, lane (p, g) to lane (p, g). The accumulating wavefronts
+// run one tile behind: in step s the score wavefronts do tile s and the accumulating ones tile s - 1, one barrier a
+// step, every LDS buffer double-buffered.
+template <int PAIRS_, int QBLOCKS_, int CHUNKS_, int QTILE_GROUP_>
+struct WsConfig : Config<32, PAIRS_, QBLOCKS_, CHUNKS_, QTILE_GROUP_> {
+  static constexpr int PAIRS = PAIRS_, THREADS = 2 * PAIRS * WAVE, ROLE_THREADS = PAIRS * WAVE;
+};
+using GridWsConfig = WsConfig<4, 2, 2, 8>;
+
+template <class C>
+struct WsShared {
+  Tile<C> tiles[2];                                      // k read by the score, vt by the accumulating wavefronts
+  half8v p[2][C::PAIRS][C::QBLOCKS][C::CHUNKS][WAVE];   // P^T, as the B operand of lane (p, g)
+  float alpha[2][C::PAIRS][C::QBLOCKS][16];              // a query's rescaling of O and L before the tile
+};
+
+// One role's share of K or V of a tile, global memory to registers to LDS: (key, 8-wide d slice) pairs
+template <class C>
+struct HalfTileLoad {
+  static constexpr int SLICES = C::KEYS * C::D / 8, PER_THREAD = (SLICES + C::ROLE_THREADS - 1) / C::ROLE_THREADS;
+  half8v x[PER_THREAD];
+  int lt;   // the thread within its role
+
+  __device__ int key(int s) const { return (lt + s * C::ROLE_THREADS) / (C::D / 8); }
+  __device__ int d(int s) const { return (lt + s * C::ROLE_THREADS) % (C::D / 8) * 8; }
+  __device__ bool mine(int s) const { return SLICES % C::ROLE_THREADS == 0 || lt + s * C::ROLE_THREADS < SLICES; }
+  template <bool GUARD>
+  __device__ void load(const _Float16* tile, int stride, int keysLeft) {
+#pragma unroll
+    for (int s = 0; s < PER_THREAD; ++s) {
+      if (!mine(s)) continue;
+      const half8v zero = {};
+      x[s] = !GUARD || key(s) < keysLeft ? load8(tile + key(s) * stride + d(s)) : zero;
+    }
+  }
+  __device__ void storeK(Tile<C>& t) const {
+#pragma unroll
+    for (int s = 0; s < PER_THREAD; ++s) {
+      if (mine(s)) *reinterpret_cast<half8v*>(&t.k[kLdsRow(key(s))][d(s)]) = x[s];
+    }
+  }
+  __device__ void storeVt(Tile<C>& t) const {
+#pragma unroll
+    for (int s = 0; s < PER_THREAD; ++s) {
+      if (!mine(s)) continue;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) t.vt[d(s) + i][vtColumn<C>(d(s) + i, key(s))] = x[s][i];
+    }
+  }
+};
+
+// The score wavefront of pair `pair`: Q, the bias and the shift m of its query blocks
+template <class C>
+struct WsScore {
+  WsShared<C>* sh;
+  const _Float16* kRow;
+  int stride, n, pair;
+  float qkScale;
+  half8v biasSelect[2];
+  QueryBlock<C> qbs[C::QBLOCKS];   // (q and m only)
+  const _Float16* biasRows[C::QBLOCKS];
+  half8v bias[C::QBLOCKS][C::CHUNKS];
+  HalfTileLoad<C> next;
+
+  // P^T of tile ti and the rescaling of the accumulators before it, for one query block
+  __device__ void softmax(int ti, int b, float (&s)[C::CHUNKS][8]) {
+    const int lane = threadIdx.x & (WAVE - 1), p = lane & 15, g = lane >> 4;
+    QueryBlock<C>& qb = qbs[b];
+    float mTile = s[0][0];
+#pragma unroll
+    for (int c = 0; c < C::CHUNKS; ++c) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) mTile = fmaxf(mTile, s[c][j]);
+    }
+    mTile = maxAcrossGroups(mTile);
+    float alpha = 1.f;
+    const bool first = ti == 0;
+    if (first || __any(mTile > RESCALE_AT)) {   // uniform over the wavefront
+      const float shift = first ? mTile : fmaxf(mTile, 0.f);
+      // nothing is accumulated before the first tile, whose shift may be far below 0 (exp2(-shift) = inf)
+      alpha = first ? 1.f : __builtin_amdgcn_exp2f(-shift);
+      qb.m += shift;
+#pragma unroll
+      for (int c = 0; c < C::CHUNKS; ++c) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s[c][j] -= shift;
+      }
+    }
+    const int buf = ti & 1;
+    if (g == 0) sh->alpha[buf][pair][b][p] = alpha;
+#pragma unroll
+    for (int c = 0; c < C::CHUNKS; ++c) {
+      half8v pt;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) pt[j] = (_Float16)__builtin_amdgcn_exp2f(s[c][j]);
+      sh->p[buf][pair][b][c][lane] = pt;
+    }
+  }
+  template <bool TAIL, Next NEXT>
+  __device__ void step(int ti) {
+    const int key0 = ti * C::KEYS;
+    if (NEXT != Next::NONE) {
+      next.template load<NEXT == Next::PARTIAL>(kRow + (size_t)(key0 + C::KEYS) * stride, stride, n - key0 - C::KEYS);
+    }
+    const Tile<C>& t = sh->tiles[ti & 1];
+#pragma unroll
+    for (int b = 0; b < C::QBLOCKS; ++b) {
+      float s[C::CHUNKS][8];
+      tileScores<C, TAIL>(t, qbs[b], bias[b], biasSelect, n - key0, qkScale, s);
+      if (NEXT != Next::NONE) loadBias<C, NEXT == Next::PARTIAL>(biasRows[b] + key0 + C::KEYS, n - key0 - C::KEYS, bias[b]);
+      softmax(ti, b, s);
+    }
+    if (NEXT != Next::NONE) next.storeK(sh->tiles[(ti + 1) & 1]);
+  }
+  // tile ti of fullTiles (and a partial one after them if tail)
+  __device__ void run(int ti, int fullTiles, bool tail) {
+    if (ti + 1 < fullTiles) step<false, Next::FULL>(ti);
+    else if (ti + 1 == fullTiles) {
+      if (tail) step<false, Next::PARTIAL>(ti);
+      else step<false, Next::NONE>(ti);
+    } else step<true, Next::NONE>(ti);
+  }
+};
+
+// The accumulating wavefront of pair `pair`: O^T and L of its query blocks
+template <class C>
+struct WsAccumulate {
+  WsShared<C>* sh;
+  const _Float16* vRow;
+  int stride, n, pair;
+  float4v o[C::QBLOCKS][C::D / 16] = {};
+  float4v l[C::QBLOCKS] = {};
+  HalfTileLoad<C> next;
+
+  __device__ void accumulate(int ti) {
+    const int lane = threadIdx.x & (WAVE - 1), p = lane & 15, g = lane >> 4, buf = ti & 1;
+    const Tile<C>& t = sh->tiles[buf];
+    const half8v ones = {1, 1, 1, 1, 1, 1, 1, 1};
+#pragma unroll
+    for (int b = 0; b < C::QBLOCKS; ++b) {
+      const float alpha = sh->alpha[buf][pair][b][p];
+      if (__any(alpha != 1.f)) {
+        l[b] *= alpha;
+#pragma unroll
+        for (int db = 0; db < C::D / 16; ++db) o[b][db] *= alpha;
+      }
+#pragma unroll
+      for (int c = 0; c < C::CHUNKS; ++c) {
+        const half8v pt = sh->p[buf][pair][b][c][lane];
+#pragma unroll
+        for (int db = 0; db < C::D / 16; ++db) {
+          const int d = 16 * db + p;
+          o[b][db] = mfma16x16x32(load8(&t.vt[d][vtColumn<C>(d, 32 * c + 8 * g)]), pt, o[b][db]);
+        }
+        l[b] = mfma16x16x32(ones, pt, l[b]);
+      }
+    }
+  }
+  // step s of fullTiles + tail steps and one more: V of tile s in, tile s - 1 accumulated
+  __device__ void run(int s, int fullTiles, bool tail) {
+    const int tiles = fullTiles + tail, key0 = s * C::KEYS;
+    if (s < fullTiles) next.template load<false>(vRow + (size_t)key0 * stride, stride, n - key0);
+    else if (s < tiles) next.template load<true>(vRow + (size_t)key0 * stride, stride, n - key0);
+    if (s > 0) accumulate(s - 1);
+    if (s < tiles) next.storeVt(sh->tiles[s & 1]);
+  }
+};
+
+template <class C>
+__global__ void __launch_bounds__(C::THREADS) gridWsK(const _Float16* __restrict__ qkvg,
+                                                      const _Float16* __restrict__ bias, int biasStride,
+                                                      _Float16* __restrict__ out, int n, int heads, int rows,
+                                                      float qkScale) {
+  constexpr int D = C::D;
+  static_assert(D == 32, "the score wavefront's Q is one k = 32 operand");
+  __shared__ alignas(16) WsShared<C> sh;
+  const int W = heads * D, stride = 4 * W, qTiles = (n - 1) / C::QUERIES + 1;
+  const Task task = workgroupTask<C>(blockIdx.x, gridDim.x, rows, qTiles);
+  const int wave = threadIdx.x / WAVE, p = threadIdx.x & 15, g = (threadIdx.x >> 4) & 3;
+  const bool scorer = __builtin_amdgcn_readfirstlane(wave) < C::PAIRS;   // (as a scalar: the roles branch on it)
+  const int pair = scorer ? wave : wave - C::PAIRS;
+  const _Float16* rowBase = qkvg + (size_t)task.row * n * stride + task.h * D;
+  int queries[C::QBLOCKS];
+#pragma unroll
+  for (int b = 0; b < C::QBLOCKS; ++b) queries[b] = task.qTile * C::QUERIES + (pair * C::QBLOCKS + b) * 16 + p;
+  const int fullTiles = n / C::KEYS;
+  const bool tail = n % C::KEYS != 0;
+  const int steps = fullTiles + tail + 1;
+
+  if (scorer) {
+    WsScore<C> sc;
+    sc.sh = &sh; sc.kRow = rowBase + W; sc.stride = stride; sc.n = n; sc.pair = pair; sc.qkScale = qkScale;
+    sc.next.lt = threadIdx.x;
+    sc.biasSelect[0] = biasSelector(0);
+    sc.biasSelect[1] = biasSelector(1);
+#pragma unroll
+    for (int b = 0; b < C::QBLOCKS; ++b) {
+      const int qClamped = min(queries[b], n - 1);   // a query past n computes a copy of the last and is not stored
+      sc.qbs[b].q[0] = load8(rowBase + (size_t)qClamped * stride + 8 * g);
+      sc.biasRows[b] = bias + ((size_t)task.h * n + qClamped) * biasStride;
+      loadBias<C, true>(sc.biasRows[b], n, sc.bias[b]);
+    }
+    sc.next.template load<true>(sc.kRow, stride, n);
+    sc.next.storeK(sh.tiles[0]);
+    __syncthreads();
+    for (int s = 0; s < steps; ++s) {
+      if (s + 1 < steps) sc.run(s, fullTiles, tail);
+      __syncthreads();
+    }
+    return;
+  }
+  WsAccumulate<C> ac;
+  ac.sh = &sh; ac.vRow = rowBase + 2 * W; ac.stride = stride; ac.n = n; ac.pair = pair;
+  ac.next.lt = threadIdx.x - C::ROLE_THREADS;
+  __syncthreads();
+  for (int s = 0; s < steps; ++s) {
+    ac.run(s, fullTiles, tail);
+    __syncthreads();
+  }
+
+  // lane (p, g) holds O^T[16 db + 4g + i][query p]
+#pragma unroll
+  for (int b = 0; b < C::QBLOCKS; ++b) {
+    if (queries[b] >= n) continue;
+    const float invL = 1.f / ac.l[b][0];
+    const size_t pos = (size_t)task.row * n + queries[b];
+    const _Float16* gate = qkvg + pos * stride + 3 * W + task.h * D;
+    _Float16* o = out + pos * W + task.h * D;
+#pragma unroll
+    for (int db = 0; db < D / 16; ++db) {
+      const int d = 16 * db + 4 * g;
+      const half4v gl = *reinterpret_cast<const half4v*>(gate + d);
+      half4v r;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) r[i] = (_Float16)(ac.o[b][db][i] * invL / (1.f + __expf(-(float)gl[i])));
+      *reinterpret_cast<half4v*>(o + d) = r;
+    }
+  }
+}
+
 // whether gridRun takes this process's unmasked 32-wide grid attention: an MI350-series GPU (gfx950), unless
 // --no-mfma-attn keeps flashGrid2R
 inline bool ready() {
@@ -473,11 +716,11 @@ void launchRows(const char* what, int n, int heads, int stride, size_t rows, Lau
 }
 // flashGrid2R's unmasked dense call (qkvg's own strides, no query bias), for head width 32 and stride a multiple of 8
 inline void gridRun(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale) {
-  using C = GridConfig;
+  using C = GridWsConfig;
   const size_t rowStride = 4 * (size_t)heads * C::D;
   launchRows<C>("gridRun", n, heads, stride, rows, [&](size_t at, size_t r, unsigned blocks) {
 #if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAA     // (no other target's device code holds the kernel)
-    gridK<C><<<blocks, C::THREADS, 0, STREAM>>>(
+    gridWsK<C><<<blocks, C::THREADS, 0, STREAM>>>(
       reinterpret_cast<const _Float16*>(qkvg + at * n * rowStride), reinterpret_cast<const _Float16*>(bias), stride,
       reinterpret_cast<_Float16*>(out + at * n * heads * C::D), n, heads, (int)r, scale * LOG2E);
 #endif
