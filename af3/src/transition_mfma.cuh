@@ -27,6 +27,7 @@
 #pragma once
 #if defined(__HIP__)
 #include <climits>
+#include <cstdint>
 #include <map>
 
 namespace mfmat {
@@ -39,7 +40,8 @@ namespace mfmat {
 #endif
 // The device passes that hold the kernels: gfx950's. gfx942 and gfx90a (LF_MFMAT 1) are left out of the code objects
 // until the kernel has run on their hardware (it passes the checks on them in an emulator); ready() is gfx950's alone.
-#if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAT == 2
+// MFMAT_ALL_CDNA (a test build's -D, never a shipped one's) builds them for gfx942 and gfx90a too, for those checks.
+#if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAT == 2 || (defined(MFMAT_ALL_CDNA) && LF_MFMAT)
 #define LF_MFMAT_BUILT 1
 #else
 #define LF_MFMAT_BUILT 0
@@ -57,13 +59,15 @@ constexpr int OB = C / 16;          // output blocks of the second product
 constexpr int FRAGS = 2 * 2 * KB + OB;   // a chunk's A operands: W1's a and b halves (2 blocks x KB each), then W2's
 constexpr int FRAG_HALVES = WAVE * 8;    // one A operand, 16 bytes a lane
 
-template <int WAVES_, int ROW_BLOCKS_>
-struct Config {
+template <int WAVES_, int ROW_BLOCKS_, int STAGE_FRAGS>
+struct StagedConfig {
   static constexpr int WAVES = WAVES_, ROW_BLOCKS = ROW_BLOCKS_;
   static constexpr int THREADS = WAVES * WAVE, ROWS = WAVES * ROW_BLOCKS * 16;
-  static constexpr int STAGE_HALVES = FRAGS * FRAG_HALVES, STAGE_LOADS = STAGE_HALVES / 8 / THREADS;
+  static constexpr int STAGE_HALVES = STAGE_FRAGS * FRAG_HALVES, STAGE_LOADS = STAGE_HALVES / 8 / THREADS;
   static_assert(STAGE_HALVES % (8 * THREADS) == 0, "a chunk's weights split evenly into 16-byte loads");
 };
+template <int WAVES_, int ROW_BLOCKS_>
+struct Config : StagedConfig<WAVES_, ROW_BLOCKS_, FRAGS> {};
 // Measured on an MI355X at 4,967 tokens against the alternatives: 8 x 1 and 4 x 1 row blocks (more wavefronts, each
 // LDS read feeding fewer MFMAs) take 1.2 times the time. 4 x 2 is 240 VGPRs, two wavefronts a SIMD.
 using TransitionConfig = Config<4, 2>;
@@ -98,6 +102,19 @@ __host__ __device__ inline size_t fragSource(int I, int j, int f, int lane, int 
   const int k = j * NC + 16 * (s >> 2) + 4 * g + (s & 3), out = 32 * (ob >> 1) + 8 * (p >> 2) + 4 * (ob & 1) + (p & 3);
   return (size_t)C * 2 * I + (size_t)k * C + out;   // (W2 follows W1 in packWeightsK's source numbering)
 }
+// AF2's ReLU form: W1 [C][I] is one half, so fragments 0 .. 2 KB - 1 are W1's, (mb, kb) in that nesting; then W2's,
+// as in fragSource
+__host__ __device__ inline size_t reluFragSource(int I, int j, int f, int lane, int s) {
+  const int p = lane & 15, g = lane >> 4;
+  if (f < 2 * KB) {
+    const int mb = f / KB, kb = f % KB;
+    return (size_t)(32 * kb + 8 * g + s) * I + j * NC + 16 * mb + p;
+  }
+  const int ob = f - 2 * KB;
+  const int k = j * NC + 16 * (s >> 2) + 4 * g + (s & 3), out = 32 * (ob >> 1) + 8 * (p >> 2) + 4 * (ob & 1) + (p & 3);
+  return (size_t)C * I + (size_t)k * C + out;
+}
+constexpr int RELU_FRAGS = 2 * KB + OB;   // a ReLU chunk's A operands
 #if LF_MFMAT_BUILT
 __global__ void packWeightsK(const _Float16* __restrict__ w1, const _Float16* __restrict__ w2, int I,
                              _Float16* __restrict__ packed) {
@@ -105,6 +122,18 @@ __global__ void packWeightsK(const _Float16* __restrict__ w1, const _Float16* __
   for (size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x; e < count; e += (size_t)gridDim.x * blockDim.x) {
     const int s = (int)(e % 8), lane = (int)(e / 8 % WAVE), f = (int)(e / FRAG_HALVES % FRAGS), j = (int)(e / FRAG_HALVES / FRAGS);
     const size_t src = fragSource(I, j, f, lane, s);
+    packed[e] = src < w1Count ? w1[src] : w2[src - w1Count];
+  }
+}
+// (a template, so that only the code objects that launch it hold it)
+template <int STAGE_FRAGS = RELU_FRAGS>
+__global__ void packReluWeightsK(const _Float16* __restrict__ w1, const _Float16* __restrict__ w2, int I,
+                                 _Float16* __restrict__ packed) {
+  const size_t count = (size_t)I / NC * STAGE_FRAGS * FRAG_HALVES, w1Count = (size_t)C * I;
+  for (size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x; e < count; e += (size_t)gridDim.x * blockDim.x) {
+    const int s = (int)(e % 8), lane = (int)(e / 8 % WAVE), f = (int)(e / FRAG_HALVES % STAGE_FRAGS),
+              j = (int)(e / FRAG_HALVES / STAGE_FRAGS);
+    const size_t src = reluFragSource(I, j, f, lane, s);
     packed[e] = src < w1Count ? w1[src] : w2[src - w1Count];
   }
 }
@@ -236,8 +265,9 @@ __device__ __forceinline__ void chunk(const _Float16* stage, RowBlock (&blocks)[
 // The block's residual add and store: lane (p, g)'s channels 32 kb + 8g + 4h + i are Y^T block 2 kb + h, element i.
 // The rows are read again (mostly from L2): kept in registers from the LayerNorm's load they cost a wavefront a SIMD,
 // and the kernel 1.9 times the time on an MI355X.
-template <class PT>
-__device__ void addAndStore(const RowBlock& b, PT* x, size_t row, size_t rows) {
+// With a bias (AF2's b2, [C]) it is added to the product before the residual.
+template <class PT, bool BIAS = false>
+__device__ void addAndStore(const RowBlock& b, PT* x, size_t row, size_t rows, const float* bias = nullptr) {
   if (row >= rows) return;
   const int g = (threadIdx.x >> 4) & 3;
 #pragma unroll
@@ -245,9 +275,18 @@ __device__ void addAndStore(const RowBlock& b, PT* x, size_t row, size_t rows) {
     PT* at = x + row * C + 32 * kb + 8 * g;
     Slice8<PT> in;
     in.load(at);
+    float y[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) y[i] = b.y[2 * kb + i / 4][i % 4];
+    if constexpr (BIAS) {
+      float bv[8];
+      __builtin_memcpy(bv, __builtin_assume_aligned(bias + 32 * kb + 8 * g, 16), sizeof(bv));
+#pragma unroll
+      for (int i = 0; i < 8; ++i) y[i] += bv[i];
+    }
     float v[8];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) v[i] = in.at(i) + b.y[2 * kb + i / 4][i % 4];
+    for (int i = 0; i < 8; ++i) v[i] = in.at(i) + y[i];
     Slice8<PT>::store(at, v);
   }
 }
@@ -293,7 +332,83 @@ __global__ void __launch_bounds__(Cfg::THREADS) transitionK(PT* __restrict__ x, 
   for (int r = 0; r < Cfg::ROW_BLOCKS; ++r) addAndStore(blocks[r], x, row0 + 16 * r, rows);
 }
 
-// W1 and W2 packed for transitionK, made once a weight pair and kept (I / NC x 24 KiB, 384 KiB at I 512)
+// AF2's form, x += ReLU(LN(x) W1 + b1) W2 + b2 with W1 [C][I]: the layouts above with W1's one half, a chunk's 16 A
+// operands packed by reluFragSource. b1 is added to H^T in f32 before the ReLU and b2 to Y^T before the residual, as
+// in fusedTransitionK's ReLU form. Y_FROM_ZERO: each chunk's Y^T product starts from zero and is added in f32, where
+// otherwise the MFMAs accumulate through C across the chunks.
+template <int WAVES_, int ROW_BLOCKS_>
+struct ReluConfig : StagedConfig<WAVES_, ROW_BLOCKS_, RELU_FRAGS> {};
+
+template <bool Y_FROM_ZERO, int RB>
+__device__ __forceinline__ void reluChunk(const _Float16* stage, const float* b1, RowBlock (&blocks)[RB]) {
+  const int lane = threadIdx.x & (WAVE - 1), g = lane >> 4;
+  auto frag = [&](int f) { return *reinterpret_cast<const half8v*>(stage + f * FRAG_HALVES + lane * 8); };
+  float bias[2][4];   // b1 of the lane's columns 16 mb + 4g + i of the chunk
+#pragma unroll
+  for (int mb = 0; mb < 2; ++mb) __builtin_memcpy(bias[mb], __builtin_assume_aligned(b1 + 16 * mb + 4 * g, 16), sizeof(bias[mb]));
+  float4v h[RB][2] = {};   // [block][mb]
+#pragma unroll
+  for (int kb = 0; kb < KB; ++kb) {
+#pragma unroll
+    for (int mb = 0; mb < 2; ++mb) {
+      const half8v a = frag(mb * KB + kb);
+#pragma unroll
+      for (int r = 0; r < RB; ++r) h[r][mb] = mma(a, blocks[r].xn[kb], h[r][mb]);
+    }
+  }
+  half8v gated[RB];
+#pragma unroll
+  for (int r = 0; r < RB; ++r) {
+#pragma unroll
+    for (int mb = 0; mb < 2; ++mb) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) gated[r][4 * mb + i] = (_Float16)fmaxf(h[r][mb][i] + bias[mb][i], 0.f);
+    }
+  }
+#pragma unroll
+  for (int ob = 0; ob < OB; ++ob) {
+    const half8v a = frag(2 * KB + ob);
+#pragma unroll
+    for (int r = 0; r < RB; ++r) {
+      if constexpr (Y_FROM_ZERO) {
+        blocks[r].y[ob] += mma(a, gated[r], float4v{});
+      } else {
+        blocks[r].y[ob] = mma(a, gated[r], blocks[r].y[ob]);
+      }
+    }
+  }
+}
+
+template <class Cfg, class PT, bool Y_FROM_ZERO>
+__global__ void __launch_bounds__(Cfg::THREADS) transitionReluK(PT* __restrict__ x, size_t rows,
+    const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const _Float16* __restrict__ packed, int I,
+    const float* __restrict__ b1, const float* __restrict__ b2) {
+  // (transitionK's body with reluChunk and the biases: a body shared through an inlined function changed transitionK's code)
+  __shared__ alignas(16) _Float16 stages[2][Cfg::STAGE_HALVES];   // (read and written 16 bytes at a time)
+  const int wave = threadIdx.x / WAVE, p = threadIdx.x & 15;
+  const size_t row0 = (size_t)blockIdx.x * Cfg::ROWS + (size_t)wave * Cfg::ROW_BLOCKS * 16 + p;
+  const int chunks = I / NC;
+
+  StageLoad<Cfg> next;
+  next.load(packed);
+  RowBlock blocks[Cfg::ROW_BLOCKS];
+#pragma unroll
+  for (int r = 0; r < Cfg::ROW_BLOCKS; ++r) loadAndNormalize(blocks[r], x, row0 + 16 * r, rows, lnScale, lnOffset);
+  next.store(stages[0]);
+  __syncthreads();
+  for (int j = 0; j < chunks; ++j) {
+    next.load(packed + (size_t)min(j + 1, chunks - 1) * Cfg::STAGE_HALVES);
+    reluChunk<Y_FROM_ZERO>(stages[j & 1], b1 + j * NC, blocks);
+    next.store(stages[(j + 1) & 1]);
+    __syncthreads();
+  }
+#pragma unroll
+  for (int r = 0; r < Cfg::ROW_BLOCKS; ++r) addAndStore<PT, true>(blocks[r], x, row0 + 16 * r, rows, b2);
+}
+
+// W1 and W2 packed for transitionK (I / NC x 24 KiB, 384 KiB at I 512), or with RELU for transitionReluK (16 KiB a
+// chunk), made once a weight pair and kept
+template <bool RELU = false>
 inline const _Float16* packedWeights(const half* w1, const half* w2, int I) {
   static LF_TLS std::map<std::pair<const half*, const half*>, _Float16*> packs;
   static LF_TLS bool hooked = false;
@@ -303,11 +418,16 @@ inline const _Float16* packedWeights(const half* w1, const half* w2, int I) {
   }
   auto it = packs.find({w1, w2});
   if (it != packs.end()) return it->second;
-  const size_t count = (size_t)I / NC * FRAGS * FRAG_HALVES;
+  const size_t count = (size_t)I / NC * (RELU ? RELU_FRAGS : FRAGS) * FRAG_HALVES;
   _Float16* out = reinterpret_cast<_Float16*>(poolAllocT<half>(count));
 #if LF_MFMAT_BUILT
-  packWeightsK<<<(unsigned)std::min<size_t>((count + 255) / 256, 4096), 256, 0, STREAM>>>(
-    reinterpret_cast<const _Float16*>(w1), reinterpret_cast<const _Float16*>(w2), I, out);
+  if constexpr (RELU) {
+    packReluWeightsK<<<(unsigned)std::min<size_t>((count + 255) / 256, 4096), 256, 0, STREAM>>>(
+      reinterpret_cast<const _Float16*>(w1), reinterpret_cast<const _Float16*>(w2), I, out);
+  } else {
+    packWeightsK<<<(unsigned)std::min<size_t>((count + 255) / 256, 4096), 256, 0, STREAM>>>(
+      reinterpret_cast<const _Float16*>(w1), reinterpret_cast<const _Float16*>(w2), I, out);
+  }
 #endif
   return packs[{w1, w2}] = out;
 }
@@ -341,10 +461,37 @@ inline bool transitionRun(float* x, size_t rows, int Cin, int I, const float* ln
 #endif
   return true;
 }
+
+// Measured on an MI355X at 816 residues (f32 pair): see the spike's results
+using ReluTransitionConfig = ReluConfig<4, 2>;
+constexpr bool RELU_Y_FROM_ZERO = true;
+// fusedTransitionRaw<true>'s AF2 form (C 128, ReLU with biases b1 [I] and b2 [C]) on the matrix cores; false where it
+// does not apply
+template <class Cfg = ReluTransitionConfig, bool Y_FROM_ZERO = RELU_Y_FROM_ZERO>
+inline bool transitionReluRun(float* x, size_t rows, int Cin, int I, const float* lnScale, const float* lnOffset,
+                              const half* W1, const half* W2, const float* b1, const float* b2, bool pairBf16) {
+  auto aligned16 = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+  if (Cin != C || I <= 0 || I % NC || !aligned16(b1) || !aligned16(b2)) return false;
+  if (rows == 0) return true;
+  const size_t blocks = (rows + Cfg::ROWS - 1) / Cfg::ROWS;
+  // (a launch's work-items stay below 2^32, as in transitionRun)
+  if (blocks * Cfg::THREADS > UINT_MAX) { fprintf(stderr, "mfmat::transitionReluRun: %zu rows is too many for one launch\n", rows); lfExit(1); }
+  const _Float16* packed = packedWeights<true>(W1, W2, I);
+#if LF_MFMAT_BUILT
+  if (pairBf16)
+    transitionReluK<Cfg, __hip_bfloat16, Y_FROM_ZERO><<<(unsigned)blocks, Cfg::THREADS, 0, STREAM>>>(
+      reinterpret_cast<__hip_bfloat16*>(x), rows, lnScale, lnOffset, packed, I, b1, b2);
+  else
+    transitionReluK<Cfg, float, Y_FROM_ZERO><<<(unsigned)blocks, Cfg::THREADS, 0, STREAM>>>(
+      x, rows, lnScale, lnOffset, packed, I, b1, b2);
+#endif
+  return true;
+}
 }  // namespace mfmat
 #else
 namespace mfmat {     // (NVIDIA GPUs: never taken)
 inline bool ready() { return false; }
 template <class... A> inline bool transitionRun(A&&...) { return false; }
+template <class... A> inline bool transitionReluRun(A&&...) { return false; }
 }  // namespace mfmat
 #endif
