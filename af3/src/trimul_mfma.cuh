@@ -285,9 +285,25 @@ __device__ __forceinline__ void load4f(float (&v)[4], const float* p) {
 // a masked (or padding) pair's a and b are exactly zero, whatever its row holds
 __device__ __forceinline__ float gated(float p, float g, float m) { return m == 0.f ? 0.f : p * sigmoid(g) * m; }
 
-// triInK's 16-row block for this wavefront: its five tiles' products and their stores
-__device__ __forceinline__ void triInBlock(const half8v (&w)[TILES][KB], const _Float16* xs, const float* ms, int rb,
-                                           unsigned q0, size_t cs, __hip_bfloat16* a, __hip_bfloat16* b, _Float16* t2) {
+// triInK's biases (AlphaFold 2's; AF3 has none) for this lane: the projection's and the gate's of its channel's a and b
+// (tiles 0-3, one column a lane) and the gating linear's of its four t2 columns. bias is [5C] in Wpg's column order,
+// then the gating linear's [C].
+struct TriInBias {
+  float ab[4] = {}, t2[4] = {};
+  __device__ void load(const float* bias) {
+    const int lane = threadIdx.x & (WAVE - 1), p = lane & 15, g = lane >> 4, wave = threadIdx.x / WAVE;
+    const int ch = 16 * wave + p;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) ab[t] = bias[(t >> 1) * 2 * C + 2 * ch + (t & 1)];
+    load4f(t2, bias + 4 * C + 16 * wave + 4 * g);
+  }
+};
+
+// triInK's 16-row block for this wavefront: its five tiles' products (plus their biases, with BIAS) and their stores
+template <bool BIAS>
+__device__ __forceinline__ void triInBlock(const half8v (&w)[TILES][KB], const TriInBias& bv, const _Float16* xs,
+                                           const float* ms, int rb, unsigned q0, size_t cs, __hip_bfloat16* a,
+                                           __hip_bfloat16* b, _Float16* t2) {
   const int lane = threadIdx.x & (WAVE - 1), p = lane & 15, g = lane >> 4, wave = threadIdx.x / WAVE;
   half8v x[KB];
   blockOperands(xs, rb, x);
@@ -297,6 +313,14 @@ __device__ __forceinline__ void triInBlock(const half8v (&w)[TILES][KB], const _
 #pragma unroll
     for (int t = 0; t < 4; ++t) acc[t] = mma(x[kb], w[t][kb], acc[t]);
     acc[4] = mma(w[4][kb], x[kb], acc[4]);
+  }
+  if constexpr (BIAS) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+      for (int t = 0; t < 4; ++t) acc[t][i] += bv.ab[t];
+      acc[4][i] += bv.t2[i];
+    }
   }
   float mv[4];
   load4f(mv, ms + 16 * rb + 4 * g);
@@ -310,16 +334,22 @@ __device__ __forceinline__ void triInBlock(const half8v (&w)[TILES][KB], const _
          packF16(acc[4][2], acc[4][3]));
 }
 
-template <class PT>
+// Bias: empty (AF3's form) or one const float*, AlphaFold 2's biases (TriInBias). A pack, so that AF3's instantiations
+// keep their parameters and code.
+template <class PT, class... Bias>
 __global__ void __launch_bounds__(THREADS) triInK(const PT* __restrict__ pair, const float* __restrict__ mask, Plane pl,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const _Float16* __restrict__ packed,
-    __hip_bfloat16* __restrict__ a, __hip_bfloat16* __restrict__ b, _Float16* __restrict__ t2) {
+    __hip_bfloat16* __restrict__ a, __hip_bfloat16* __restrict__ b, _Float16* __restrict__ t2,
+    Bias... bias) {
+  constexpr bool BIAS = sizeof...(Bias) > 0;
   __shared__ alignas(16) _Float16 xs[2][ROWS * LDX];   // (read and written 16 bytes at a time)
   __shared__ alignas(16) float ms[2][ROWS];
   const size_t cs = (size_t)pl.np * pl.np;
   const unsigned tiles = (unsigned)((cs + ROWS - 1) / ROWS);
   half8v w[TILES][KB];
   loadWeights(packed, w);
+  TriInBias bv;
+  if constexpr (BIAS) bv.load(bias...);
   LnParams ln;
   ln.load(lnScale, lnOffset);
   TileRows<PT, Plane> rows;
@@ -332,7 +362,7 @@ __global__ void __launch_bounds__(THREADS) triInK(const PT* __restrict__ pair, c
     if (tile + gridDim.x < tiles) rows.load(pair, pl, (tile + gridDim.x) * ROWS);
     __syncthreads();
 #pragma unroll 1
-    for (int rb = 0; rb < ROW_BLOCKS && q0 + 16 * rb < cs; ++rb) triInBlock(w, xs[buf], ms[buf], rb, q0, cs, a, b, t2);
+    for (int rb = 0; rb < ROW_BLOCKS && q0 + 16 * rb < cs; ++rb) triInBlock<BIAS>(w, bv, xs[buf], ms[buf], rb, q0, cs, a, b, t2);
   }
 }
 
@@ -459,10 +489,12 @@ struct Pair4<float> {
   __device__ static void store(void* p, const float (&o)[4]) { __builtin_memcpy(__builtin_assume_aligned(p, 16), o, sizeof(o)); }
 };
 
-template <class PT>
+// Bias: empty (AF3's form) or one const float*, AlphaFold 2's output projection bias [C] (a pack, as triInK's).
+template <class PT, class... Bias>
 __global__ void __launch_bounds__(THREADS) triOutK(const __hip_bfloat16* __restrict__ prod, const _Float16* __restrict__ t2,
     Plane pl, const float* __restrict__ cnScale, const float* __restrict__ cnOffset, const _Float16* __restrict__ packed,
-    PT* __restrict__ pair) {
+    PT* __restrict__ pair, Bias... bias) {
+  constexpr bool BIAS = sizeof...(Bias) > 0;
   __shared__ float raw[OUT_ROWS * LDR];
   __shared__ alignas(16) _Float16 xs[OUT_ROWS * LDX];   // (read and written 16 bytes at a time)
   const int lane = threadIdx.x & (WAVE - 1), wave = threadIdx.x / WAVE, p = lane & 15, g = lane >> 4;
@@ -474,6 +506,12 @@ __global__ void __launch_bounds__(THREADS) triOutK(const __hip_bfloat16* __restr
     w[kb] = *reinterpret_cast<const half8v*>(packed + (wave * TILES * KB + kb) * FRAG_HALVES + lane * 8);
   LnParams ln;
   ln.load(cnScale, cnOffset);
+  // the output projection's bias of this lane's four columns (AlphaFold 2's; AF3 has none)
+  float ob[4] = {};
+  if constexpr (BIAS) {
+    const float* b[] = {bias...};
+    load4f(ob, b[0] + 16 * wave + 4 * g);
+  }
   // this thread's share of a tile's product: channel ch, rows r16 .. r16 + 15
   const int ch = threadIdx.x / 4, r16 = 16 * (threadIdx.x % 4);
   const __hip_bfloat16* src = prod + (size_t)ch * cs + r16;
@@ -528,7 +566,7 @@ __global__ void __launch_bounds__(THREADS) triOutK(const __hip_bfloat16* __restr
       const half4v gt = gate[rb];
       float o[4];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) o[i] = old[rb].at(i) + acc[i] * sigmoid((float)gt[i]);
+      for (int i = 0; i < 4; ++i) o[i] = old[rb].at(i) + (BIAS ? acc[i] + ob[i] : acc[i]) * sigmoid((float)gt[i]);
       Pair4<PT>::store(pair + (size_t)pr[rb] * C + 16 * wave + 4 * g, o);
     }
   }
@@ -647,6 +685,23 @@ inline bool triInRun(const float* pair, bool pairBf16, const float* mask, const 
 #endif
   return true;
 }
+// ...and its AlphaFold 2 form (triInRaw<bf16, true>: bias [5C] as triInRaw takes it)
+// (templates, so that the biased kernels are instantiated only where they are called)
+template <class PT>
+inline bool triInRunBiased(const PT* pair, const float* mask, const float* lnScale, const float* lnOffset,
+                           const half* wpg, const half* wg, const float* bias, __hip_bfloat16* a, __hip_bfloat16* b,
+                           half* t2, int n, int np, size_t cs) {
+  if (n <= 0 || np % 8 || np < n || cs != (size_t)np * np || cs + ROWS > INT_MAX || !bias) return false;
+  const _Float16* packed = packedWeights<TRI_IN>(wpg, wg);
+  const Plane pl{n, np};
+  const unsigned tiles = (unsigned)((cs + ROWS - 1) / ROWS);
+#if LF_MFMATRI_BUILT
+  static const unsigned slots = residentGroups(triInK<PT, const float*>);
+  triInK<PT, const float*><<<std::min(slots, tiles), THREADS, 0, STREAM>>>(
+      pair, mask, pl, lnScale, lnOffset, packed, a, b, reinterpret_cast<_Float16*>(t2), bias);
+#endif
+  return true;
+}
 // gridInRaw's AF3 form (C 128, q/k/v/gate 4C wide, f16 out, no e4m3 outputs) on the matrix cores; gateBias the gate's
 // bias ([C], or null); false where it does not apply. An attention with a pair mask (mask non-null) is declined: a masked
 // pair's row is projected like any other, and the masked attention still reads its k and v, so a non-finite value there
@@ -697,6 +752,21 @@ inline bool triOutRun(const __hip_bfloat16* prod, const float* cnScale, const fl
 #endif
   return true;
 }
+// ...and its AlphaFold 2 form (triOutRaw<bf16, true>: the output projection's bias [C])
+template <class PT>
+inline bool triOutRunBiased(const __hip_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* wout,
+                            const float* bias, const half* t2, PT* pair, int n, int np, size_t cs) {
+  if (n <= 0 || np % 8 || np < n || cs != (size_t)np * np || cs > INT_MAX || !bias) return false;
+  const _Float16* packed = packedWeights<TRI_OUT>(wout, wout);
+  const Plane pl{n, np};
+  const unsigned tiles = (unsigned)(cs / OUT_ROWS);
+#if LF_MFMATRI_BUILT
+  static const unsigned slots = residentGroups(triOutK<PT, const float*>);
+  triOutK<PT, const float*><<<std::min(slots, tiles), THREADS, 0, STREAM>>>(
+      prod, reinterpret_cast<const _Float16*>(t2), pl, cnScale, cnOffset, packed, pair, bias);
+#endif
+  return true;
+}
 // gridOutRaw's C 128 form on the matrix cores (ob the output projection's bias, or null); false where it does not apply
 inline bool gridOutRun(const half* gathered, const half* wout, const float* ob, float* pair, bool pairBf16, int n,
                        size_t q0, size_t rows, bool tr) {
@@ -727,5 +797,7 @@ template <class... A> inline bool triInRun(A&&...) { return false; }
 template <class... A> inline bool gridInRun(A&&...) { return false; }
 template <class... A> inline bool triOutRun(A&&...) { return false; }
 template <class... A> inline bool gridOutRun(A&&...) { return false; }
+template <class... A> inline bool triInRunBiased(A&&...) { return false; }
+template <class... A> inline bool triOutRunBiased(A&&...) { return false; }
 }  // namespace mfmatri
 #endif
