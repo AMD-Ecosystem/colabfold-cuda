@@ -665,6 +665,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 #ifdef AF2_DROPOUT_TEST
   if (getenv("AF2_TEST_NO_GRAPH")) graphs = false;
 #endif
+  if (getenv("CF_DUMP_AF2TRI") || getenv("CF_DUMP_AF2GRID")) graphs = false;   // (the dump hook copies to the host)
   static LF_TLS std::array<int, 6> lastShape{};
   const std::array<int, 6> shape{ t.L, t.N, t.E, t.T, templates, (int)multimer };
   const int capturePass = warm || shape == lastShape ? 0 : 1;
