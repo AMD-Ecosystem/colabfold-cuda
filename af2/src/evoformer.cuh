@@ -828,8 +828,54 @@ inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, fl
   addBiasSwapInto(msa, out, P(A + "/attention/output_b", blk), rowsN, L, C, true);
 }
 
+// Development hook for dev/spike/af2transition: CF_DUMP_AF2_TRANSITION=DIR logs every 128-channel transition call to
+// stderr and writes the inputs of calls CF_DUMP_AF2_TRANSITION_AT and the one after it (counted from 0, default 0), the
+// first CF_DUMP_AF2_TRANSITION_ROWS rows (default 2^18), to DIR/call<k>/ in the harness's dump format, and exits after
+// the second.
+inline void dumpAf2TransitionInputs(const float* x, size_t rows, int C, int I, const std::string& T, int blk) {
+  static const char* dir = getenv("CF_DUMP_AF2_TRANSITION");
+  if (!dir || C != 128) return;
+  static int call = 0;
+  static const int at = getenv("CF_DUMP_AF2_TRANSITION_AT") ? atoi(getenv("CF_DUMP_AF2_TRANSITION_AT")) : 0;
+  static const size_t want = getenv("CF_DUMP_AF2_TRANSITION_ROWS") ? atol(getenv("CF_DUMP_AF2_TRANSITION_ROWS")) : (size_t)1 << 18;
+  const int k = call++;
+  fprintf(stderr, "af2 transition call %d: %s block %d rows %zu C %d I %d pair %s\n", k, T.c_str(), blk, rows, C, I,
+          PAIR16 ? "bf16" : "f32");
+  if (k < at || k > at + 1) return;
+  const size_t r = std::min(rows, want), xBytes = r * C * (PAIR16 ? 2 : 4);
+  std::vector<char> hx(xBytes);
+  std::vector<float> sc(C), of(C), b1(I), b2(C);
+  std::vector<half> w1((size_t)C * I), w2((size_t)I * C);
+  CK(cudaStreamSynchronize(STREAM));
+  CK(cudaMemcpy(hx.data(), x, xBytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(sc.data(), P(T + "/input_layer_norm/scale", blk), C * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(of.data(), P(T + "/input_layer_norm/offset", blk), C * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(b1.data(), P(T + "/transition1/bias", blk), I * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(b2.data(), P(T + "/transition2/bias", blk), C * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(w1.data(), PH(T + "/transition1/weights", blk), w1.size() * 2, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(w2.data(), PH(T + "/transition2/weights", blk), w2.size() * 2, cudaMemcpyDeviceToHost));
+  const std::string out = std::string(dir) + "/call" + std::to_string(k);
+  if (mkdir(out.c_str(), 0755) != 0 && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", out.c_str()); lfExit(1); }
+  auto put = [&](const std::string& name, const void* p, size_t bytes) {
+    FILE* f = fopen((out + "/" + name).c_str(), "wb");
+    if (!f || fwrite(p, 1, bytes, f) != bytes || fclose(f) != 0) { fprintf(stderr, "cannot write %s/%s\n", out.c_str(), name.c_str()); lfExit(1); }
+  };
+  put(PAIR16 ? "x.bf16" : "x.f32", hx.data(), xBytes);
+  put("ln_scale.f32", sc.data(), C * 4);
+  put("ln_offset.f32", of.data(), C * 4);
+  put("b1.f32", b1.data(), I * 4);
+  put("b2.f32", b2.data(), C * 4);
+  put("w1.f16", w1.data(), w1.size() * 2);
+  put("w2.f16", w2.data(), w2.size() * 2);
+  const std::string meta = std::to_string(r) + " " + std::to_string(C) + " " + std::to_string(I) + " " + (PAIR16 ? "bf16" : "f32") +
+                           " " + std::to_string(rows) + "\n";
+  put("meta.txt", meta.data(), meta.size());
+  fprintf(stderr, "dumped af2 transition call %d (%zu of %zu rows) to %s\n", k, r, rows, out.c_str());
+  if (k == at + 1) { fflush(stdout); fflush(stderr); _exit(0); }
+}
 inline void transition(float* x, size_t rows, int C, const std::string& T, int blk) {
   int I = (int)dimW(T + "/transition1/weights", blk < 0 ? 1 : 2);     // 4C in the stacks, 2C in the template's
+  if (FAST) dumpAf2TransitionInputs(x, rows, C, I, T, blk);
   // at 128 channels (the pair stacks) af3's fused transition, its ReLU-with-bias form: the LayerNorm'd
   // rows and the widened ones never written
   // ...and on an FP8 card its e4m3 form (fp8pair.cuh), the f16 one where that does not apply
