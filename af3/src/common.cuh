@@ -116,6 +116,8 @@ struct ProcessSettings {
   bool noMfmaTriIn = false, noMfmaTriOut = false, noMfmaGridIn = false, noMfmaGridOut = false;
   bool noMfmaTmplAttn = false;   // --no-mfma-tmpl-attn: flashGridHalf for the template stack's triangle attention on gfx950
                                  // too (flash_mfma.cuh)
+  bool noMfmaLnHeads = false;    // --no-mfma-ln-heads: lnHeadsK for the single track's pair-logit projection on gfx950 too
+                                 // (lnheads_mfma.cuh)
 #endif
 };
 inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)
@@ -144,6 +146,7 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
     else if (!strcmp(argv[i], "--no-mfma-grid-in")) s.noMfmaGridIn = true;
     else if (!strcmp(argv[i], "--no-mfma-grid-out")) s.noMfmaGridOut = true;
     else if (!strcmp(argv[i], "--no-mfma-tmpl-attn")) s.noMfmaTmplAttn = true;
+    else if (!strcmp(argv[i], "--no-mfma-ln-heads")) s.noMfmaLnHeads = true;
 #endif
     else argv[kept++] = argv[i];
   }

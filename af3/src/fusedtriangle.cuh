@@ -990,10 +990,18 @@ inline void lnHeadsRaw(const float* x, const float* scale, const float* offset, 
     lnHeadsK<C, N, WARPS, PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
       x, scale, offset, w, out, rows, biasOut, L, H, stride, tr, r0, pairMask, rowBias));
 }
+#include "lnheads_mfma.cuh"     // (lnHeads128's matrix-core form on HIP)
 template <int N, int C = 128>
 inline void lnHeads128(const float* x, const std::string& scale, const std::string& offset, const std::string& w,
                        float* out, size_t rows, const float* rowBias = nullptr) {
   lnHeadsRaw<N, C>(x, W(scale), W(offset), Wh(w), out, rows, nullptr, 0, 0, 0, false, 0, nullptr, rowBias);
+}
+// lnHeads128 on the matrix cores where that applies (gfx950: lnheads_mfma.cuh), for AF3's single track alone
+template <int N, int C = 128>
+inline void lnHeads128Mfma(const float* x, const std::string& scale, const std::string& offset, const std::string& w,
+                           float* out, size_t rows, const float* rowBias = nullptr) {
+  if (mfmat::lnHeadsReady() && mfmat::lnHeadsRun<N, C>(x, W(scale), W(offset), Wh(w), out, rows, rowBias, PAIR16)) return;
+  lnHeads128<N, C>(x, scale, offset, w, out, rows, rowBias);
 }
 
 // The grid attention's input projection: LN(pair row) -> q, k, v, gate (C x NQ), for output rows

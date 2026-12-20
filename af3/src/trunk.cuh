@@ -2418,8 +2418,8 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
       if constexpr (std::is_same_v<T, half>) {
         if (C == 128 && heads == 16) {
           PAIR16 = pair16;
-          lnHeads128<16>(prow, B + ".singlePairLogitsNormScale", B + ".singlePairLogitsNormOffset",
-                         B + ".singlePairLogitsProjection", pl, rows);
+          lnHeads128Mfma<16>(prow, B + ".singlePairLogitsNormScale", B + ".singlePairLogitsNormOffset",
+                             B + ".singlePairLogitsProjection", pl, rows);
           PAIR16 = false;
           fusedHeads = true;
         } else {
@@ -2458,8 +2458,8 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
   if constexpr (std::is_same_v<T, half>) {
     if (C == 128 && heads == 16) {     // one kernel: LN, the projection, the head-major layout
       PAIR16 = pair16;
-      lnHeads128<16>(pair, B + ".singlePairLogitsNormScale", B + ".singlePairLogitsNormOffset",
-                     B + ".singlePairLogitsProjection", pl, pairs, extraBias);
+      lnHeads128Mfma<16>(pair, B + ".singlePairLogitsNormScale", B + ".singlePairLogitsNormOffset",
+                         B + ".singlePairLogitsProjection", pl, pairs, extraBias);
       PAIR16 = false;
       fused = extraFused = true;
     } else {
