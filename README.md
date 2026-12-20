@@ -93,7 +93,9 @@ bash build.sh bioemu2 rfd4p msap    # the others, by name, when you want them
   So do `cf-af3`'s and `cf-af2`'s triangle multiplication input and output stages and triangle attention input and
   output projections, in about a tenth to a quarter of the time; `--no-mfma-trimul-in`, `--no-mfma-trimul-out`,
   `--no-mfma-grid-in` and `--no-mfma-grid-out` keep the generic kernels for both. So does `cf-af3`'s template stack's
-  triangle attention, in about a sixth of the time; `--no-mfma-tmpl-attn` keeps the generic kernel.
+  triangle attention, in about a sixth of the time; `--no-mfma-tmpl-attn` keeps the generic kernel. So does `cf-af3`'s
+  single track's projection of the pair to per-head logits, in about a quarter of the time; `--no-mfma-ln-heads` keeps
+  the generic kernel.
   `--profile` reads rocprofiler-sdk (`librocprofiler-sdk.so.1`, in the same wheels) in place of CUPTI.
 - On Google Colab, `bash colab_setup.sh --accept-model-terms=alphafold3` builds `cf-af3`, `cf-af2` and `cf-ef2` and
   fetches their weights in one step. The flag accepts AlphaFold 3's terms (below): without it the build completes
