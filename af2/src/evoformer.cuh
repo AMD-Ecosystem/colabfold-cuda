@@ -841,6 +841,13 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
                              PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                              P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
     return;
+  // ...on MI350 (gfx950) its form for the matrix cores' own layouts (af3/src/transition_mfma.cuh), unless
+  // --no-mfma-transition
+  if (FAST && C == 128 && mfmat::ready() &&
+      mfmat::transitionReluRun(x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+                               PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
+                               P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk), PAIR16))
+    return;
   if (FAST && fusedTransitionRaw<true>(x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                                        PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                                        P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))

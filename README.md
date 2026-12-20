@@ -87,8 +87,9 @@ bash build.sh bioemu2 rfd4p msap    # the others, by name, when you want them
   hipBLASLt (`--no-fp8` turns them off); the hand-written FP8 kernels are not available there yet.
   On MI350 (gfx950) the triangle attention runs on a kernel written for the matrix cores' own layouts, in about a
   tenth of the generic kernel's time on an MI355X; `--no-mfma-attn` keeps the generic kernel. So does `cf-af3`'s pair
-  transition, in about a twenty-fifth of the time; `--no-mfma-transition` keeps the generic kernel. So does its
-  diffusion transformer's attention, in about a tenth of the time; `--no-mfma-token-attn` keeps the generic kernel.
+  transition, in about a twenty-fifth of the time, and `cf-af2`'s, in about a tenth; `--no-mfma-transition` keeps the
+  generic kernel for both. So does `cf-af3`'s diffusion transformer's attention, in about a tenth of the time;
+  `--no-mfma-token-attn` keeps the generic kernel.
   So do its triangle multiplication's input and output stages and its triangle attention's input and output
   projections, in about a tenth to a fifth of the time; `--no-mfma-trimul-in`, `--no-mfma-trimul-out`,
   `--no-mfma-grid-in` and `--no-mfma-grid-out` keep the generic kernels. So does its template stack's triangle
