@@ -990,9 +990,44 @@ inline void lnHeadsRaw(const float* x, const float* scale, const float* offset, 
     lnHeadsK<C, N, WARPS, PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
       x, scale, offset, w, out, rows, biasOut, L, H, stride, tr, r0, pairMask, rowBias));
 }
+// Dev hook for dev/spike/ln_heads: with CF_DUMP_LNHEADS=dir, writes lnHeads128 call CF_DUMP_LNHEADS_AT's inputs (and the
+// next call's) to dir/call<k>: the first CF_DUMP_LNHEADS_ROWS rows (default all) of x, the LayerNorm, the projection,
+// the row bias and meta.txt "rows C N dtype callRows rowBias".
+inline void dumpLnHeads(const float* x, const float* scale, const float* offset, const half* w, size_t rows, int C, int N,
+                        const float* rowBias, const std::string& name) {
+  static const char* dir = getenv("CF_DUMP_LNHEADS");
+  if (!dir) return;
+  static int call = -1;
+  static const int at = getenv("CF_DUMP_LNHEADS_AT") ? atoi(getenv("CF_DUMP_LNHEADS_AT")) : 0;
+  static const size_t want = getenv("CF_DUMP_LNHEADS_ROWS") ? strtoull(getenv("CF_DUMP_LNHEADS_ROWS"), nullptr, 10) : SIZE_MAX;
+  ++call;
+  fprintf(stderr, "lnHeads call %d: %s rows %zu C %d N %d rowBias %d pair %s\n", call, name.c_str(), rows, C, N,
+          rowBias != nullptr, PAIR16 ? "bf16" : "f32");
+  if (call < at || call > at + 1) return;
+  const size_t m = std::min(rows, want), es = PAIR16 ? 2 : 4;
+  CK(cudaStreamSynchronize(STREAM));
+  const std::string out = std::string(dir) + "/call" + std::to_string(call);
+  if (mkdir(out.c_str(), 0755) != 0 && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", out.c_str()); lfExit(1); }
+  auto put = [&](const std::string& file, const void* d, size_t bytes) {
+    std::vector<char> h(bytes);
+    CK(cudaMemcpy(h.data(), d, bytes, cudaMemcpyDeviceToHost));
+    FILE* f = fopen((out + "/" + file).c_str(), "wb");
+    if (!f || fwrite(h.data(), 1, bytes, f) != bytes || fclose(f) != 0) { fprintf(stderr, "cannot write %s/%s\n", out.c_str(), file.c_str()); lfExit(1); }
+  };
+  put(PAIR16 ? "x.bf16" : "x.f32", x, m * C * es);
+  put("scale.f32", scale, (size_t)C * 4);
+  put("offset.f32", offset, (size_t)C * 4);
+  put("w.f16", w, (size_t)C * N * 2);
+  if (rowBias) put("rowbias.f32", rowBias, m * 4);
+  const std::string meta = std::to_string(m) + " " + std::to_string(C) + " " + std::to_string(N) + " " + (PAIR16 ? "bf16" : "f32") +
+                           " " + std::to_string(rows) + " " + std::to_string(rowBias != nullptr) + "\n";
+  FILE* f = fopen((out + "/meta.txt").c_str(), "w");
+  if (!f || fputs(meta.c_str(), f) < 0 || fclose(f) != 0) { fprintf(stderr, "cannot write %s/meta.txt\n", out.c_str()); lfExit(1); }
+}
 template <int N, int C = 128>
 inline void lnHeads128(const float* x, const std::string& scale, const std::string& offset, const std::string& w,
                        float* out, size_t rows, const float* rowBias = nullptr) {
+  dumpLnHeads(x, W(scale), W(offset), Wh(w), rows, C, N, rowBias, w);
   lnHeadsRaw<N, C>(x, W(scale), W(offset), Wh(w), out, rows, nullptr, 0, 0, 0, false, 0, nullptr, rowBias);
 }
 
