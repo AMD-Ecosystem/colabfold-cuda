@@ -74,6 +74,10 @@ using GridConfig = Config<32, 4, 2, 2, 8>;
 // time: 4 x 2 queries 103 / 105, 4 x 1 95 / 123, 8 x 1 105 / 108, 32-key tiles 119 / 113, 128-key tiles 143 / 116,
 // query-tile groups of 8 or 32 99-100 / 106-109.
 using TokenConfig = Config<48, 8, 2, 2, 1>;
+#ifndef MFMAA_TOKEN_ROW_CONFIG
+#define MFMAA_TOKEN_ROW_CONFIG 48, 4, 1, 2, 1
+#endif
+using TokenRowConfig = Config<MFMAA_TOKEN_ROW_CONFIG>;
 // The template stack's triangle attention (head width 16). Measured on an MI355X at 1,208 / 4,967 tokens (434 / 256
 // rows), in % of this one's time: 4 x 4 queries 98 / 99, 8 x 2 108 / 108, 128-key tiles 106 / 103, 8 x 2 with 128-key
 // tiles 109 / 104, 4 x 4 with 128-key tiles 134 / 124, query-tile groups of 1 (8 x 2) 108 / 114, 32-key tiles 112 / 122.
@@ -484,10 +488,11 @@ inline void gridRun(const half* qkvg, const half* bias, int stride, half* out, i
   });
 }
 // The diffusion transformer's token attention (flashGridHalf's unmasked dense call: every query, rows from 0), head
-// width 48: q + qBias (qBias [heads * 48] f32, or null) against every key, bias stride a multiple of 8
-inline void tokenRun(const half* qkvg, const half* bias, int stride, const float* qBias, half* out, int n, int heads,
-                     size_t rows, float scale) {
-  using C = TokenConfig;
+// width 48: q + qBias (qBias [heads * 48] f32, or null) against every key, bias stride a multiple of 8. C: the
+// kernel configuration (tokenRun's for several rows, tokenRowRun's for one)
+template <class C>
+void tokenRunAt(const half* qkvg, const half* bias, int stride, const float* qBias, half* out, int n, int heads,
+                size_t rows, float scale) {
   const size_t rowStride = 4 * (size_t)heads * C::D;
   launchRows<C>("tokenRun", n, heads, stride, rows, [&](size_t at, size_t r, unsigned blocks) {
 #if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAA     // (no other target's device code holds the kernel)
@@ -498,6 +503,18 @@ inline void tokenRun(const half* qkvg, const half* bias, int stride, const float
     else gridK<C><<<blocks, C::THREADS, 0, STREAM>>>(q, b, stride, o, n, heads, (int)r, scale * LOG2E);
 #endif
   });
+}
+// cf-af3's: the samples as rows
+inline void tokenRun(const half* qkvg, const half* bias, int stride, const float* qBias, half* out, int n, int heads,
+                     size_t rows, float scale) {
+  tokenRunAt<TokenConfig>(qkvg, bias, stride, qBias, out, n, heads, rows, scale);
+}
+// ESMFold2's sampler: one row, so smaller query tiles to fill the GPU. A template, so that only a program that calls it
+// (cf-ef2) holds the kernel.
+template <class C = TokenRowConfig>
+void tokenRowRun(const half* qkvg, const half* bias, int stride, const float* qBias, half* out, int n, int heads,
+                 float scale) {
+  tokenRunAt<C>(qkvg, bias, stride, qBias, out, n, heads, 1, scale);
 }
 // The template stack's triangle attention: flashGridHalf's unmasked dense call at head width 16 (qkvg's own strides,
 // no query bias), bias stride a multiple of 8. A template, so that only a program that calls it (cf-af3) holds the
@@ -520,6 +537,7 @@ inline bool ready() { return false; }
 template <class... A> inline void gridRun(A&&...) {}
 inline bool tokenReady() { return false; }
 template <class... A> inline void tokenRun(A&&...) {}
+template <class... A> inline void tokenRowRun(A&&...) {}
 inline bool templateReady() { return false; }
 template <class... A> inline void templateRun(A&&...) {}
 }  // namespace mfmaa
