@@ -1282,16 +1282,19 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       __nv_bfloat16* ab = scratch<__nv_bfloat16>("tri.abf", cs * C);
       __nv_bfloat16* bb = scratch<__nv_bfloat16>("tri.bbf", cs * C);
       __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs * C);
-      // (an MI350-series GPU: both stages on the matrix cores' own layouts, trimul_mfma.cuh)
+      // (an MI350-series GPU: both stages on the matrix cores' own layouts, trimul_mfma.cuh; the outgoing direction's
+      // a and b written transposed, so that its contraction takes the incoming one's GEMM layout and hipBLASLt loads
+      // one kernel library for the two, not two)
       const bool inMfma = mfmatri::triInReady() &&
         mfmatri::triInRun(pair, PAIR16, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pg),
-                          Wh(pre + ".gatingLinear"), ab, bb, t2, n, np, cs);
+                          Wh(pre + ".gatingLinear"), ab, bb, t2, n, np, cs, outgoing);
+      const bool trAB = inMfma && outgoing;
       // (a small pair: the kernels in warp sets, fused256.cuh's triInSets)
       if (!inMfma && !triInSets(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                 triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), ab, bb, t2,
                                 n, np, cs, nullptr))
         triIn128(pair, mask, pre, pg, ab, bb, t2, n, np, cs);
-      triContractBf16(outgoing, np, cs, C, alpha, ab, bb, pb);
+      triContractBf16(outgoing && !trAB, np, cs, C, alpha, trAB ? bb : ab, trAB ? ab : bb, pb);
       const bool outMfma = mfmatri::triOutReady() &&
         mfmatri::triOutRun(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"), t2,
                            into(pair), PAIR16, n, np, cs);
