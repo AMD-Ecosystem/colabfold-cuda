@@ -933,6 +933,49 @@ inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string
                                               out, T, C, ld, o, og, ogb);
 }
 
+// Development hook for dev/spike/diff_attn: CF_DUMP_DIFF_ATTN=DIR logs every f16 token attention call to stderr and
+// writes the inputs of the calls listed in CF_DUMP_DIFF_ATTN_AT (comma-separated, counted from 0, default 0) to
+// DIR/call<k>/ in the harness's dump format (one row: ESMFold2 samples one structure at a time), and exits after the
+// last of them.
+inline void dumpDiffAttnInputs(const half* qkvg, const half* bias, int stride, int n, int heads, int D, const float* qBias) {
+  static const char* dir = getenv("CF_DUMP_DIFF_ATTN");
+  if (!dir) return;
+  static int call = 0;
+  static const std::vector<int> at = [] {
+    std::vector<int> v;
+    for (const char* s = getenv("CF_DUMP_DIFF_ATTN_AT") ? getenv("CF_DUMP_DIFF_ATTN_AT") : "0"; *s; ++s) {
+      v.push_back(atoi(s));
+      while (s[1] && *s != ',') ++s;
+    }
+    return v;
+  }();
+  const int k = call++;
+  fprintf(stderr, "diffusion attention call %d: n %d rows 1 heads %d D %d stride %d qBias %s%s\n", k, n, heads, D, stride,
+          qBias ? "yes" : "no", EF2_QROWS ? " sharded" : "");
+  if (std::find(at.begin(), at.end(), k) == at.end()) return;
+  if (EF2_QROWS) { fprintf(stderr, "dumpDiffAttnInputs: a sharded call is not dumped\n"); lfExit(1); }
+  const size_t W = (size_t)heads * D, qkvgCount = (size_t)n * 4 * W, biasCount = (size_t)heads * n * stride;
+  std::vector<half> hq(qkvgCount), hb(biasCount);
+  std::vector<float> hqb(qBias ? W : 0);
+  CK(cudaStreamSynchronize(STREAM));
+  CK(cudaMemcpy(hq.data(), qkvg, qkvgCount * 2, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(hb.data(), bias, biasCount * 2, cudaMemcpyDeviceToHost));
+  if (qBias) CK(cudaMemcpy(hqb.data(), qBias, W * 4, cudaMemcpyDeviceToHost));
+  const std::string out = std::string(dir) + "/call" + std::to_string(k);
+  if (mkdir(out.c_str(), 0755) != 0 && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", out.c_str()); lfExit(1); }
+  auto put = [&](const std::string& name, const void* p, size_t bytes) {
+    FILE* f = fopen((out + "/" + name).c_str(), "wb");
+    if (!f || fwrite(p, 1, bytes, f) != bytes || fclose(f) != 0) { fprintf(stderr, "cannot write %s/%s\n", out.c_str(), name.c_str()); lfExit(1); }
+  };
+  put("qkvg.f16", hq.data(), qkvgCount * 2);
+  put("bias.f16", hb.data(), biasCount * 2);
+  if (qBias) put("qbias.f32", hqb.data(), W * 4);
+  const std::string meta = std::to_string(n) + " 1 " + std::to_string(heads) + " " + std::to_string(D) + " " + std::to_string(stride) +
+                           " " + (qBias ? "1" : "0") + "\n";
+  put("meta.txt", meta.data(), meta.size());
+  fprintf(stderr, "dumped diffusion attention call %d to %s\n", k, out.c_str());
+  if (k == *std::max_element(at.begin(), at.end())) { fflush(stdout); fflush(stderr); _exit(0); }
+}
 inline void tokenBlock(const Denoiser& d, float* a, int b) {
   int T = d.T, C = d.Ct, Hh = d.heads, D = C / Hh, ld = d.entries * C, nb = d.tokenBlocks;
   size_t tcVec = (C & 3) == 0 ? (size_t)T * (C >> 2) : (size_t)T * C;
@@ -957,6 +1000,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     mg::Shared* ohS = EF2_QROWS ? &mg::shared("ef2.tok.oh", (size_t)T * C * 2) : nullptr;
     half* oh = ohS ? (half*)ohS->local : scratch<half>("tb.oh", (size_t)T * C);
     if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
+    dumpDiffAttnInputs(qh, (const half*)d.biases[b], d.stride, T, Hh, D, F(B + "attention/queryBias"));
     flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, 1.f / sqrtf((float)D),
                     F(B + "attention/queryBias"));
     FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
@@ -996,6 +1040,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     mg::Shared* ohS = EF2_QROWS ? &mg::shared("ef2.tok.oh", (size_t)T * C * 2) : nullptr;
     half* oh = ohS ? (half*)ohS->local : scratch<half>("tb.oh", (size_t)T * C);
     if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
+    dumpDiffAttnInputs(qh, (const half*)d.biases[b], d.stride, T, Hh, D, F(B + "attention/queryBias"));
     flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, 1.f / sqrtf((float)D),
                     F(B + "attention/queryBias"));
     FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
