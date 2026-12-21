@@ -126,6 +126,20 @@ struct Plane {
     const unsigned i = q / (unsigned)np, j = q - i * (unsigned)np;
     return i < (unsigned)n && j < (unsigned)n ? (size_t)i * n + j : NONE;
   }
+  __device__ unsigned t2Row(unsigned q) const { return q; }
+};
+// The plane transposed: row q = j * np + i is pair (i, j), and t2 keeps Plane's rows, so a and b are written as the
+// transposes of Plane's
+struct PlaneT {
+  int n, np;
+  __device__ size_t pairOf(unsigned q) const {
+    const unsigned j = q / (unsigned)np, i = q - j * (unsigned)np;
+    return i < (unsigned)n && j < (unsigned)n ? (size_t)i * n + j : NONE;
+  }
+  __device__ unsigned t2Row(unsigned q) const {
+    const unsigned j = q / (unsigned)np, i = q - j * (unsigned)np;
+    return i * (unsigned)np + j;
+  }
 };
 
 // The sum of 16 values as a binary tree, then over a row's 16 lanes the same way: a row of equal values has an exact
@@ -171,7 +185,8 @@ __device__ __forceinline__ float gated(float p, float g, float m) { return m == 
 
 // lnK: row q of the padded plane LayerNorm'd into xn[q] (f16, C wide); a padding row is zeros. LN_LANES lanes a row,
 // LN_ROWS rows a workgroup a step, the grid striding over the rows.
-__global__ void __launch_bounds__(LN_THREADS) lnK(const float* __restrict__ pair, Plane pl, const float* __restrict__ lnScale,
+template <class PL>
+__global__ void __launch_bounds__(LN_THREADS) lnK(const float* __restrict__ pair, PL pl, const float* __restrict__ lnScale,
                                                   const float* __restrict__ lnOffset, _Float16* __restrict__ xn, unsigned rows) {
   const int c0 = 16 * (threadIdx.x % LN_LANES);
   float sc[16], of[16];
@@ -197,8 +212,8 @@ __global__ void __launch_bounds__(LN_THREADS) lnK(const float* __restrict__ pair
 // (consecutive blockIdx.x), and each set of SPLIT takes a contiguous run of 16-row blocks (so the four blocks that share
 // a 128-byte line of a and b are written by one wavefront, one after another). A wavefront loads the
 // next block's rows while it multiplies this one's.
-template <bool ZERO, int GPW, int NW>
-__global__ void __launch_bounds__(NW * WAVE) projK(const _Float16* __restrict__ xn, const float* __restrict__ mask, Plane pl,
+template <bool ZERO, int GPW, int NW, class PL>
+__global__ void __launch_bounds__(NW * WAVE) projK(const _Float16* __restrict__ xn, const float* __restrict__ mask, PL pl,
     const _Float16* __restrict__ packed, _Float16* __restrict__ a, _Float16* __restrict__ b, _Float16* __restrict__ t2) {
   constexpr int SPLIT = IN_GROUPS / (GPW * NW);
   static_assert(SPLIT * GPW * NW == IN_GROUPS, "the groups split evenly");
@@ -253,7 +268,7 @@ __global__ void __launch_bounds__(NW * WAVE) projK(const _Float16* __restrict__ 
       const size_t at = (size_t)(ch0 + p) * cs + q0 + 4 * g;
       store2(a + at, packF16(va[0], va[1]), packF16(va[2], va[3]));
       store2(b + at, packF16(vb[0], vb[1]), packF16(vb[2], vb[3]));
-      store2(t2 + (size_t)(q0 + p) * C + ch0 + 4 * g, packF16(acc[4][0], acc[4][1]), packF16(acc[4][2], acc[4][3]));
+      store2(t2 + (size_t)pl.t2Row(q0 + p) * C + ch0 + 4 * g, packF16(acc[4][0], acc[4][1]), packF16(acc[4][2], acc[4][3]));
     }
     if (rb + 1 < rb1) {
 #pragma unroll
@@ -374,22 +389,28 @@ inline bool planeOk(int n, int np, size_t cs) {
   return deviceOk() && n > 0 && np % 8 == 0 && np >= n && cs == (size_t)np * np && cs <= UINT_MAX;
 }
 // The input stage. xn: scratch of cs x C halves (the LN'd rows). False (nothing launched) where the sizes are outside
-// the kernels' range.
+// the kernels' range. With tr, a and b are written transposed in each channel (PlaneT), t2 as without.
 inline bool triInRun(const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* wpg,
-                     const half* wg, half* a, half* b, half* t2, half* xn, int n, int np, size_t cs) {
+                     const half* wg, half* a, half* b, half* t2, half* xn, int n, int np, size_t cs, bool tr = false) {
   if (!planeOk(n, np, cs) || !aligned(pair, 16) || !aligned(lnScale, 16) || !aligned(lnOffset, 16) || !aligned(xn, 16) ||
       !aligned(a, 8) || !aligned(b, 8) || !aligned(t2, 8))
     return false;
   const _Float16* pk = packed<IN_PACKED>(wpg, wg);
-  const Plane pl{n, np};
   const unsigned rows = (unsigned)cs, blocks = (unsigned)(cs / 16);
   _Float16* x = reinterpret_cast<_Float16*>(xn);
-  lnK<<<std::min((rows + LN_ROWS - 1) / LN_ROWS, LN_MAX_GROUPS), LN_THREADS, 0, STREAM>>>(pair, pl, lnScale, lnOffset, x, rows);
-  constexpr int GPW = 2, NW = 4, SPLIT = IN_GROUPS / (GPW * NW);
-  static const unsigned sets = std::max(1u, residentGroups(projK<IN_ZERO, GPW, NW>, NW * WAVE) / SPLIT);
-  const unsigned units = std::min(sets, blocks);
-  projK<IN_ZERO, GPW, NW><<<SPLIT * units, NW * WAVE, 0, STREAM>>>(x, mask, pl, pk, reinterpret_cast<_Float16*>(a),
-                                                                      reinterpret_cast<_Float16*>(b), reinterpret_cast<_Float16*>(t2));
+  auto launch = [&](auto pl) {
+    using PL = decltype(pl);
+    lnK<<<std::min((rows + LN_ROWS - 1) / LN_ROWS, LN_MAX_GROUPS), LN_THREADS, 0, STREAM>>>(pair, pl, lnScale, lnOffset, x,
+                                                                                         rows);
+    constexpr int GPW = 2, NW = 4, SPLIT = IN_GROUPS / (GPW * NW);
+    static const unsigned sets = std::max(1u, residentGroups(projK<IN_ZERO, GPW, NW, PL>, NW * WAVE) / SPLIT);
+    const unsigned units = std::min(sets, blocks);
+    projK<IN_ZERO, GPW, NW, PL><<<SPLIT * units, NW * WAVE, 0, STREAM>>>(x, mask, pl, pk, reinterpret_cast<_Float16*>(a),
+                                                                          reinterpret_cast<_Float16*>(b),
+                                                                          reinterpret_cast<_Float16*>(t2));
+  };
+  if (tr) launch(PlaneT{n, np});
+  else launch(Plane{n, np});
   return true;
 }
 inline bool triOutRun(const float* prod, const float* cnScale, const float* cnOffset, const half* wout, const half* t2,

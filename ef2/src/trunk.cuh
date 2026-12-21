@@ -279,7 +279,7 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
     }
   }
   TA *a, *b;
-  bool done = false, transposed = false;
+  bool done = false, transposed = false, trOut = false;
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
     // an H100/H200 from 256 tokens: the input and output kernels on wgmma, a and b in one allocation (triin90.cuh, pair90.cuh)
     if (C == tri90::CZ && tri90::use(L)) {
@@ -300,8 +300,12 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
           roomFor(6 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn" })) {
         std::string pg = concatColumns("f/" + Tn + "projectionGate~", C, {{"f/" + Tn + "projection", 2 * C, false},
                                                                          {"f/" + Tn + "gate", 2 * C, false}});
+        // (the outgoing direction's a and b written transposed: its contraction then takes the incoming one's GEMM
+        // layout, so that hipBLASLt loads one kernel library for the two, not two)
         mfmaIn = mfma256::triInRun(pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), Wh(pg),
-                                   Fh(Tn + "gatingLinear"), a, b, t2, scratch<half>("ftri.xn", plane * C), L, Lp, plane);
+                                   Fh(Tn + "gatingLinear"), a, b, t2, scratch<half>("ftri.xn", plane * C), L, Lp, plane,
+                                   outgoing);
+        trOut = mfmaIn && outgoing;
       }
     }
     if (!mfmaIn) triIn256<TA>(pair, mask, Tn, a, b, t2, L, Lp, plane);
@@ -322,12 +326,13 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
     }
   } else {
   const float one = 1.f, zero = 0.f;
-  if (outgoing)
+  if (outgoing && !trOut)
     CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_T, CUBLAS_OP_N, Lp, Lp, Lp, &one, b, ta, Lp, plane, a, ta, Lp,
                                   plane, &zero, prod, tp, Lp, plane, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   else
-    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, Lp, Lp, Lp, &one, a, ta, Lp, plane, b, ta, Lp,
-                                  plane, &zero, prod, tp, Lp, plane, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, Lp, Lp, Lp, &one, trOut ? b : a, ta, Lp, plane, trOut ? a : b,
+                                  ta, Lp, plane, &zero, prod, tp, Lp, plane, C, CUBLAS_COMPUTE_32F,
+                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   }
   if constexpr (std::is_same_v<TP, __nv_bfloat16>) {
     if (done) {
