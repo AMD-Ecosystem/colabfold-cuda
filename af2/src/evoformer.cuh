@@ -1730,15 +1730,18 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     TriFused w = triFusedWeights(T, blk, C);
     __nv_bfloat16* a = scratch<__nv_bfloat16>("ftri.abf", plane * C); __nv_bfloat16* b = scratch<__nv_bfloat16>("ftri.bbf", plane * C);
     half* t2 = scratch<half>("ftri.t2", plane * C);
-    // (an MI350-series GPU, an f32 pair: both stages on the matrix cores' own layouts, trimul_mfma.cuh)
+    // (an MI350-series GPU, an f32 pair: both stages on the matrix cores' own layouts, trimul_mfma.cuh; the outgoing
+    // direction's a and b written transposed, so that its contraction takes the incoming one's GEMM layout and
+    // hipBLASLt loads one kernel library for the two, not two)
     const bool inMfma = !PAIR16 && mfmatri::triInReady() &&
       mfmatri::triInRunBiased(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wpg,
-                              PH(T + "/gating_linear/weights", blk), w.bias, a, b, t2, L, Lp, plane);
+                              PH(T + "/gating_linear/weights", blk), w.bias, a, b, t2, L, Lp, plane, outgoing);
+    const bool trAB = inMfma && outgoing;
     if (!inMfma && !triInSets(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wt, a, b, t2, L, Lp, plane, w.bias))
       triInRaw<__nv_bfloat16, true>(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk),
                                     w.wpg, PH(T + "/gating_linear/weights", blk), w.bias, a, b, t2, L, Lp, plane);
     __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.pbf", plane * C);
-    triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod);
+    triContractBf16(outgoing && !trAB, Lp, plane, C, 1.f, trAB ? b : a, trAB ? a : b, prod);
     const bool outMfma = !PAIR16 && mfmatri::triOutReady() &&
       mfmatri::triOutRunBiased(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
                                PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, dst, L, Lp, plane);
