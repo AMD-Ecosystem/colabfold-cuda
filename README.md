@@ -87,12 +87,15 @@ bash build.sh bioemu2 rfd4p msap    # the others, by name, when you want them
   hipBLASLt (`--no-fp8` turns them off); the hand-written FP8 kernels are not available there yet.
   On MI350 (gfx950) the triangle attention runs on a kernel written for the matrix cores' own layouts, in about a
   tenth of the generic kernel's time on an MI355X; `--no-mfma-attn` keeps the generic kernel. So does `cf-af3`'s pair
-  transition, in about a twenty-fifth of the time, and `cf-af2`'s, in about a tenth; `--no-mfma-transition` keeps the
-  generic kernel for both. So does `cf-af3`'s diffusion transformer's attention, in about a tenth of the time;
-  `--no-mfma-token-attn` keeps the generic kernel.
+  transition, in about a twenty-fifth of the time, `cf-af2`'s, in about a tenth, and the widening half of `cf-ef2`'s,
+  in about a twelfth; `--no-mfma-transition` keeps the generic kernel for all three. So does `cf-af3`'s diffusion
+  transformer's attention, in about a tenth of the time; `--no-mfma-token-attn` keeps the generic kernel.
   So do `cf-af3`'s and `cf-af2`'s triangle multiplication input and output stages and triangle attention input and
   output projections, in about a tenth to a quarter of the time; `--no-mfma-trimul-in`, `--no-mfma-trimul-out`,
-  `--no-mfma-grid-in` and `--no-mfma-grid-out` keep the generic kernels for both. So does `cf-af3`'s template stack's
+  `--no-mfma-grid-in` and `--no-mfma-grid-out` keep the generic kernels for both. So do `cf-ef2`'s triangle
+  multiplication input and output stages, in about a twelfth and an eighth of the time (`--no-mfma-trimul-in` and
+  `--no-mfma-trimul-out`); its output stage normalizes the float32 product where the generic kernel first rounds it to
+  bf16, so `cf-ef2`'s default folds differ slightly from the generic kernels' folds. So does `cf-af3`'s template stack's
   triangle attention, in about a sixth of the time; `--no-mfma-tmpl-attn` keeps the generic kernel. So does `cf-af3`'s
   single track's projection of the pair to per-head logits, in about a quarter of the time; `--no-mfma-ln-heads` keeps
   the generic kernel.

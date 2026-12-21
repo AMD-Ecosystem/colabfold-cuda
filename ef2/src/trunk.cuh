@@ -219,6 +219,24 @@ inline void pairTransition(float* pair, int L, int C, const std::string& Tn) { r
 #include "../../af3/src/tricontract.cuh"
 #include "fp8tri.cuh"
 #include "pair90.cuh"      // (Hopper: the triangle's input and output kernels and the pair transition on wgmma and TMA)
+#include "trimul256_mfma.cuh"      // (an MI350-series GPU: the triangle's input and output stages on the matrix cores)
+#include "transition256_mfma.cuh"  // (...and the pair transition's widening)
+// whether the f32-pair f16 form's triangle stages take trimul256_mfma.cuh's kernels: an MI350-series GPU (gfx950), unless
+// --no-mfma-trimul-in or --no-mfma-trimul-out keeps triIn256K or triangleOutK
+inline bool mfmaTri256In() {
+#if defined(__HIP__)
+  return !proc().noMfmaTriIn && mfma256::deviceOk();
+#else
+  return false;
+#endif
+}
+inline bool mfmaTri256Out() {
+#if defined(__HIP__)
+  return !proc().noMfmaTriOut && mfma256::deviceOk();
+#else
+  return false;
+#endif
+}
 template <class TA, class TP>
 inline void triangle256As(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
                           cudaDataType ta, cudaDataType tp) {
@@ -275,7 +293,18 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
   }
   if (!done) {
     a = scratch<TA>("ftri.a", plane * C); b = scratch<TA>("ftri.b", plane * C);
-    triIn256<TA>(pair, mask, Tn, a, b, t2, L, Lp, plane);
+    bool mfmaIn = false;
+    if constexpr (std::is_same_v<TA, half> && std::is_same_v<TP, float>) {
+      // (its LayerNorm'd rows are a sixth plane-sized buffer beside a, b, t2 and the f32 product: taken where that fits)
+      if (C == 256 && !PAIR16 && mfmaTri256In() &&
+          roomFor(6 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn" })) {
+        std::string pg = concatColumns("f/" + Tn + "projectionGate~", C, {{"f/" + Tn + "projection", 2 * C, false},
+                                                                         {"f/" + Tn + "gate", 2 * C, false}});
+        mfmaIn = mfma256::triInRun(pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), Wh(pg),
+                                   Fh(Tn + "gatingLinear"), a, b, t2, scratch<half>("ftri.xn", plane * C), L, Lp, plane);
+      }
+    }
+    if (!mfmaIn) triIn256<TA>(pair, mask, Tn, a, b, t2, L, Lp, plane);
   }
   TP* prod = scratch<TP>("ftri.prod", plane * C);
   if constexpr (std::is_same_v<TA, __nv_bfloat16>) {   // af3's contraction, a cached plan at every size
@@ -306,6 +335,11 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
       else tri90::triOut(prod, t2, pair, L, Lp, Tn);
       return;
     }
+  }
+  if constexpr (std::is_same_v<TP, float>) {
+    if (C == 256 && !PAIR16 && mfmaTri256Out() &&
+        mfma256::triOutRun(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp, plane))
+      return;
   }
   triangleOut<4>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp);
 }
@@ -511,9 +545,14 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
     return;
   }
   half* g = scratch<half>("ftr.g", std::min(P, chunk) * I);
+  // (an MI350-series GPU: the widening on the matrix cores, transition256_mfma.cuh, unless --no-mfma-transition; the
+  //  chunks are the same either way, so the down projection's GEMMs are too)
+  const bool mfmaUp = mfmat::ready();
   for (size_t r0 = 0; r0 < P; r0 += chunk) {
     size_t r = std::min(chunk, P - r0);
-    transitionUp<8>(pair + r0 * C, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, g, r, I);
+    if (!(mfmaUp && mfmatu::transitionUpRun(pair + r0 * C, false, r, C, I, F(Tn + "inputLayerNormScale"),
+                                            F(Tn + "inputLayerNormOffset"), Fh(Tn + "transition1"), g)))
+      transitionUp<8>(pair + r0 * C, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, g, r, I);
     ltGemm(g, Fh(Tn + "transition2"), pair + r0 * C, false, r, I, C, nullptr, false, 1.f);
   }
 }
