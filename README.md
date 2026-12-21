@@ -89,7 +89,8 @@ bash build.sh bioemu2 rfd4p msap    # the others, by name, when you want them
   tenth of the generic kernel's time on an MI355X; `--no-mfma-attn` keeps the generic kernel. So does `cf-af3`'s pair
   transition, in about a twenty-fifth of the time, `cf-af2`'s, in about a tenth, and the widening half of `cf-ef2`'s,
   in about a twelfth; `--no-mfma-transition` keeps the generic kernel for all three. So does `cf-af3`'s diffusion
-  transformer's attention, in about a tenth of the time; `--no-mfma-token-attn` keeps the generic kernel.
+  transformer's attention, in about a tenth of the time, and `cf-ef2`'s, in about an eighth at 1,208 tokens and a
+  fifteenth at 2,278; `--no-mfma-token-attn` keeps the generic kernel for both.
   So do `cf-af3`'s and `cf-af2`'s triangle multiplication input and output stages and triangle attention input and
   output projections, in about a tenth to a quarter of the time; `--no-mfma-trimul-in`, `--no-mfma-trimul-out`,
   `--no-mfma-grid-in` and `--no-mfma-grid-out` keep the generic kernels for both. So do `cf-ef2`'s triangle

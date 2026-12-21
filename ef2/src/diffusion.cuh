@@ -933,6 +933,20 @@ inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string
                                               out, T, C, ld, o, og, ogb);
 }
 
+// The token attention of block b: af3's flash kernel (the query bias, QK^T, the pair bias, the softmax, PV and the gate),
+// on an MI350-series GPU (gfx950) the kernel on the matrix cores' own layouts that af3's diffusion takes (flash_mfma.cuh;
+// one GPU's whole query range, head width 48), unless --no-mfma-token-attn
+inline void tokenAttention(const Denoiser& d, const half* qh, half* oh, int b, int D, const float* qBias) {
+  const int T = d.T, Hh = d.heads;
+  const float scale = 1.f / sqrtf((float)D);
+  if (!EF2_QROWS && D == 48 && d.stride % 8 == 0 && mfmaa::tokenReady()) {
+    mfmaa::tokenRun(qh, (const half*)d.biases[b], d.stride, qBias, oh, T, Hh, 1, scale);
+    return;
+  }
+  if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
+  flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, scale, qBias);
+  FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
+}
 inline void tokenBlock(const Denoiser& d, float* a, int b) {
   int T = d.T, C = d.Ct, Hh = d.heads, D = C / Hh, ld = d.entries * C, nb = d.tokenBlocks;
   size_t tcVec = (C & 3) == 0 ? (size_t)T * (C >> 2) : (size_t)T * C;
@@ -956,10 +970,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     toHalfRowsK<<<blocks((size_t)T * C), 256, 0, STREAM>>>(qkvg, qh, (size_t)T * 4 * C);
     mg::Shared* ohS = EF2_QROWS ? &mg::shared("ef2.tok.oh", (size_t)T * C * 2) : nullptr;
     half* oh = ohS ? (half*)ohS->local : scratch<half>("tb.oh", (size_t)T * C);
-    if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
-    flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, 1.f / sqrtf((float)D),
-                    F(B + "attention/queryBias"));
-    FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
+    tokenAttention(d, qh, oh, b, D, F(B + "attention/queryBias"));
     if (ohS) mg::allGather(*ohS, (size_t)EF2_QLO * C * 2, (size_t)EF2_QROWS * C * 2);   // (every rank's query rows)
     gemmHPre(oh, Fh(B + "attention/outWeights"), o, T, C, C);
     adaLN<half>(d, a, xh, 4 * b + 2, B + "transition/adaln/",
@@ -995,10 +1006,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     toHalfRowsK<<<blocks((size_t)T * C), 256, 0, STREAM>>>(qkvg, qh, (size_t)T * 4 * C);
     mg::Shared* ohS = EF2_QROWS ? &mg::shared("ef2.tok.oh", (size_t)T * C * 2) : nullptr;
     half* oh = ohS ? (half*)ohS->local : scratch<half>("tb.oh", (size_t)T * C);
-    if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
-    flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, 1.f / sqrtf((float)D),
-                    F(B + "attention/queryBias"));
-    FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
+    tokenAttention(d, qh, oh, b, D, F(B + "attention/queryBias"));
     if (ohS) mg::allGather(*ohS, (size_t)EF2_QLO * C * 2, (size_t)EF2_QROWS * C * 2);   // (every rank's query rows)
     float* ctx = scratch<float>("tb.ctx", (size_t)T * C);
     halfToFloatK<<<blocks(tcVec), 256, 0, STREAM>>>(oh, ctx, (size_t)T * C);
