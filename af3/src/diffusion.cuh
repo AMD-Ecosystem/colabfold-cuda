@@ -1388,7 +1388,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (shardedQ) { FLASH_QLO = sh::DLO; FLASH_QHI = sh::DLO + sh::DROWS; FLASH_BIAS_ROWS = sh::DROWS; }
       const float* keyMask = MASK_ALL_ONES ? nullptr : maskRows;
       const float* qBias = kqNorm ? nullptr : W(B + ".qBias");
-      // (an MI350-series GPU, one GPU's whole query range, no mask: flash_mfma.cuh's kernel on the matrix cores' own
+      // (an MI300/MI350 GPU, one GPU's whole query range, no mask: flash_mfma.cuh's kernel on the matrix cores' own
       // layouts)
       if (!shardedQ && !keyMask && D == 48 && tc.stride % 8 == 0 && mfmaa::tokenReady())
         mfmaa::tokenRun(qkvg, tc.biasHalf[b], tc.stride, qBias, o, n, heads, NS, 1.f / sqrtf((float)D));

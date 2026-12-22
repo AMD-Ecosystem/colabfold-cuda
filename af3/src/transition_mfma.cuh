@@ -38,10 +38,10 @@ namespace mfmat {
 #else
 #define LF_MFMAT 0
 #endif
-// The device passes that hold the kernels: gfx950's. gfx942 and gfx90a (LF_MFMAT 1) are left out of the code objects
-// until the kernel has run on their hardware (it passes the checks on them in an emulator); ready() is gfx950's alone.
-// MFMAT_ALL_CDNA (a test build's -D, never a shipped one's) builds them for gfx942 and gfx90a too, for those checks.
-#if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAT == 2 || (defined(MFMAT_ALL_CDNA) && LF_MFMAT)
+// The device passes that hold the kernels: gfx950's and gfx942's. gfx90a (LF_MFMAT 1) is left out of the code objects
+// until the kernels have run on its hardware (they pass the checks on it in an emulator); ready() is gfx950's and
+// gfx942's alone. MFMAT_ALL_CDNA (a test build's -D, never a shipped one's) builds them for gfx90a too, for those checks.
+#if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAT == 2 || (LF_MFMAT && (defined(__gfx942__) || defined(MFMAT_ALL_CDNA)))
 #define LF_MFMAT_BUILT 1
 #else
 #define LF_MFMAT_BUILT 0
@@ -432,16 +432,18 @@ inline const _Float16* packedWeights(const half* w1, const half* w2, int I) {
   return packs[{w1, w2}] = out;
 }
 
-// whether this process's pair transition takes transitionRun (or AF2's transitionReluRun): an MI350-series GPU (gfx950),
-// unless --no-mfma-transition keeps fusedTransitionK. (See LF_MFMAT_BUILT.)
-inline bool ready() {
+// whether this process's GPU is one the kernels are built for (LF_MFMAT_BUILT): an MI350-series (gfx950) or MI300-series
+// (gfx942) GPU
+inline bool builtFor() {
   static const bool on = [] {
-    if (proc().noMfmaTransition) return false;
     int d; hipDeviceProp_t p; CK(cudaGetDevice(&d)); CK(hipGetDeviceProperties(&p, d));
-    return !strncmp(p.gcnArchName, "gfx950", 6);
+    return !strncmp(p.gcnArchName, "gfx950", 6) || !strncmp(p.gcnArchName, "gfx942", 6);
   }();
   return on;
 }
+// whether this process's pair transition takes transitionRun (or AF2's transitionReluRun): builtFor(), unless
+// --no-mfma-transition keeps fusedTransitionK
+inline bool ready() { return !proc().noMfmaTransition && builtFor(); }
 // fusedTransitionRaw's AF3 form (C 128, SwiGLU, no biases) on the matrix cores; false where it does not apply
 inline bool transitionRun(float* x, size_t rows, int Cin, int I, const float* lnScale, const float* lnOffset,
                           const half* W1, const half* W2, bool pairBf16) {

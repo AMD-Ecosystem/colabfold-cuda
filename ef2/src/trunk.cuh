@@ -219,10 +219,10 @@ inline void pairTransition(float* pair, int L, int C, const std::string& Tn) { r
 #include "../../af3/src/tricontract.cuh"
 #include "fp8tri.cuh"
 #include "pair90.cuh"      // (Hopper: the triangle's input and output kernels and the pair transition on wgmma and TMA)
-#include "trimul256_mfma.cuh"      // (an MI350-series GPU: the triangle's input and output stages on the matrix cores)
+#include "trimul256_mfma.cuh"      // (an MI300/MI350 GPU: the triangle's input and output stages on the matrix cores)
 #include "transition256_mfma.cuh"  // (...and the pair transition's widening)
-// whether the f32-pair f16 form's triangle stages take trimul256_mfma.cuh's kernels: an MI350-series GPU (gfx950), unless
-// --no-mfma-trimul-in or --no-mfma-trimul-out keeps triIn256K or triangleOutK
+// whether the f32-pair f16 form's triangle stages take trimul256_mfma.cuh's kernels: an MI350-series (gfx950) or
+// MI300-series (gfx942) GPU, unless --no-mfma-trimul-in or --no-mfma-trimul-out keeps triIn256K or triangleOutK
 inline bool mfmaTri256In() {
 #if defined(__HIP__)
   return !proc().noMfmaTriIn && mfma256::deviceOk();
@@ -416,10 +416,14 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
     }
     static bool attr = false;
     if (!attr) { smemAttr((transitionUpK<256, WU, 16, 8>), (int)smem); attr = true; }
+    // (an MI300-series GPU: the widening on the matrix cores, as below)
+    const bool mfmaUp = mfmat::ready();
     for (size_t r0 = 0; r0 < P; r0 += chunk) {
       size_t r = std::min(chunk, P - r0);
-      transitionUpK<256, WU, 16, 8><<<(unsigned)((r + R - 1) / R), 32 * WU, smem, STREAM>>>(
-        pair + r0 * C, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, g, r, I);
+      if (!(mfmaUp && mfmatu::transitionUpRun(pair + r0 * C, false, r, C, I, F(Tn + "inputLayerNormScale"),
+                                              F(Tn + "inputLayerNormOffset"), Fh(Tn + "transition1"), g)))
+        transitionUpK<256, WU, 16, 8><<<(unsigned)((r + R - 1) / R), 32 * WU, smem, STREAM>>>(
+          pair + r0 * C, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, g, r, I);
       ltGemm(g, Fh(Tn + "transition2"), pair + r0 * C, false, r, I, C, nullptr, false, 1.f);
     }
     return;
@@ -550,7 +554,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
     return;
   }
   half* g = scratch<half>("ftr.g", std::min(P, chunk) * I);
-  // (an MI350-series GPU: the widening on the matrix cores, transition256_mfma.cuh, unless --no-mfma-transition; the
+  // (an MI300/MI350 GPU: the widening on the matrix cores, transition256_mfma.cuh, unless --no-mfma-transition; the
   //  chunks are the same either way, so the down projection's GEMMs are too)
   const bool mfmaUp = mfmat::ready();
   for (size_t r0 = 0; r0 < P; r0 += chunk) {

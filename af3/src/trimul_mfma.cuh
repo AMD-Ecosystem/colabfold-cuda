@@ -41,10 +41,10 @@ namespace mfmatri {
 #else
 #define LF_MFMATRI 0
 #endif
-// The device passes that hold the kernels: gfx950's. gfx942 and gfx90a (LF_MFMATRI 1) are left out of the code objects
-// until the kernels have run on their hardware (they pass the checks on them in an emulator); the *Ready() functions
-// below are gfx950's alone.
-#if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMATRI == 2
+// The device passes that hold the kernels: gfx950's and gfx942's (gridInStagedK gfx950's, cf-af3's gridInK gfx942's).
+// gfx90a (LF_MFMATRI 1) is left out of the code objects until the kernels have run on its hardware (they pass the
+// checks on it in an emulator); the *Ready() functions below are gfx950's and gfx942's alone.
+#if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMATRI == 2 || (LF_MFMATRI && defined(__gfx942__))
 #define LF_MFMATRI_BUILT 1
 #else
 #define LF_MFMATRI_BUILT 0
@@ -97,11 +97,13 @@ __device__ __forceinline__ float4v mma(half8v a, half8v b, float4v c) {
 // f16 (triInK, gridInK) its rounding hides the difference, and the products accumulate through C.
 __device__ __forceinline__ float4v mmaAdd(half8v a, half8v b, float4v c) {
   const float4v zero = {};
-#if LF_MFMATRI == 1   // (each 16-deep half from zero too: chained, the emulated gfx942 measured 1.09 times the error)
+#if LF_MFMATRI == 1   // (each 16-deep half from zero too: chained, the emulated gfx942 measured 1.09 times the error;
+                      // the halves summed before c: added to c one at a time, an MI300X's f32-pair gridOutK update
+                      // measured up to 1.15 times the replaced kernel's error on small inputs, summed first 0.97)
   const half4v alo = __builtin_shufflevector(a, a, 0, 1, 2, 3), ahi = __builtin_shufflevector(a, a, 4, 5, 6, 7);
   const half4v blo = __builtin_shufflevector(b, b, 0, 1, 2, 3), bhi = __builtin_shufflevector(b, b, 4, 5, 6, 7);
-  c += __builtin_amdgcn_mfma_f32_16x16x16f16(alo, blo, zero, 0, 0, 0);
-  return c + __builtin_amdgcn_mfma_f32_16x16x16f16(ahi, bhi, zero, 0, 0, 0);
+  return c + (__builtin_amdgcn_mfma_f32_16x16x16f16(alo, blo, zero, 0, 0, 0) +
+              __builtin_amdgcn_mfma_f32_16x16x16f16(ahi, bhi, zero, 0, 0, 0));
 #else
   return c + mma(a, b, zero);
 #endif
@@ -503,7 +505,7 @@ __global__ void __launch_bounds__(THREADS) gridInK(const PT* __restrict__ pair, 
 //   - The q/k/v/gate stores: a wavefront's 16 rows x 64 columns are turned through LDS, so that each store writes 128
 //     contiguous bytes of eight rows where the products' layout gives 8 bytes a row: a further 0.80 at 4967 and 0.78 at
 //     1208.
-// 88 KiB of LDS a workgroup, which only gfx950 (the one target built, LF_MFMATRI_BUILT) has.
+// 88 KiB of LDS a workgroup, which only gfx950 has: gfx942's 64 KiB takes gridInK (gridInRun).
 #if defined(MFMATRI_GRID_IN_STAGED)
 constexpr int GRID_ROWS = 128;
 constexpr int GRID_ROW_BLOCKS = GRID_ROWS / 16;
@@ -768,20 +770,23 @@ inline unsigned residentGroups(K kernel, int threads = THREADS) {
   return (unsigned)(std::max(1, perCu) * cus);
 }
 
-// whether this process's GPU is an MI350-series GPU (gfx950), which takes the launchers below unless the command line
-// keeps the kernel they replace (--no-mfma-trimul-in, --no-mfma-grid-in, --no-mfma-trimul-out, --no-mfma-grid-out).
-// (See LF_MFMATRI_BUILT.)
-inline bool gfx950() {
-  static const bool on = [] {
-    int d; hipDeviceProp_t p; CK(cudaGetDevice(&d)); CK(hipGetDeviceProperties(&p, d));
-    return !strncmp(p.gcnArchName, "gfx950", 6);
-  }();
-  return on;
+// whether this process's GPU is an MI350-series (gfx950) or MI300-series (gfx942) GPU, which takes the launchers below
+// unless the command line keeps the kernel they replace (--no-mfma-trimul-in, --no-mfma-grid-in, --no-mfma-trimul-out,
+// --no-mfma-grid-out). (See LF_MFMATRI_BUILT.)
+inline bool archIs(const char* arch) {
+  int d; hipDeviceProp_t p; CK(cudaGetDevice(&d)); CK(hipGetDeviceProperties(&p, d));
+  return !strncmp(p.gcnArchName, arch, strlen(arch));
 }
-inline bool triInReady() { return !proc().noMfmaTriIn && gfx950(); }
-inline bool gridInReady() { return !proc().noMfmaGridIn && gfx950(); }
-inline bool triOutReady() { return !proc().noMfmaTriOut && gfx950(); }
-inline bool gridOutReady() { return !proc().noMfmaGridOut && gfx950(); }
+inline bool gfx950() { static const bool on = archIs("gfx950"); return on; }
+inline bool gfx942() { static const bool on = archIs("gfx942"); return on; }
+inline bool triInReady() { return !proc().noMfmaTriIn && (gfx950() || gfx942()); }
+inline bool gridInReady() { return !proc().noMfmaGridIn && (gfx950() || gfx942()); }
+inline bool triOutReady() { return !proc().noMfmaTriOut && (gfx950() || gfx942()); }
+inline bool gridOutReady() { return !proc().noMfmaGridOut && (gfx950() || gfx942()); }
+// whether an MI300-series GPU (gfx942) takes both triangle stages below for a padded plane of cs pairs: its 64 KiB of
+// LDS fits none of the fused triangle kernels these replace, so a caller there takes these for the two stages together
+// (triInRun and triOutRun accept the plane), or the triangle's other path for both
+inline bool triBothGfx942(size_t cs) { return gfx942() && triInReady() && triOutReady() && cs + ROWS <= INT_MAX; }
 // triInRaw's AF3 form (C 128, bf16 a and b, no biases) on the matrix cores; false where it does not apply. With tr, a
 // and b are written transposed in each channel (PlaneT), t2 as without
 inline bool triInRun(const float* pair, bool pairBf16, const float* mask, const float* lnScale, const float* lnOffset,
@@ -837,12 +842,13 @@ inline bool gridInRun(const float* pair, bool pairBf16, const float* mask, const
                       const half* wq, const float* gateBias, half* out, int n, size_t q0, size_t rows, bool tr,
                       const half* wb, half* bias, int heads, int stride, bool swap, size_t wlo, size_t whi) {
 #if defined(MFMATRI_GRID_IN_STAGED)
-  constexpr int TILE = GRID_ROWS;
-  const bool outAligned = reinterpret_cast<uintptr_t>(out) % 16 == 0;    // (gridBlockStaged's 16-byte stores)
+  const bool staged = !gfx942();     // (an MI300-series GPU: gridInK, gridInStagedK wanting more LDS than it has)
+  const int TILE = staged ? GRID_ROWS : ROWS;
 #else
+  constexpr bool staged = false;
   constexpr int TILE = ROWS;
-  const bool outAligned = true;
 #endif
+  const bool outAligned = !staged || reinterpret_cast<uintptr_t>(out) % 16 == 0;    // (gridBlockStaged's 16-byte stores)
   if (mask || n <= 0 || (size_t)n * n + TILE > INT_MAX || q0 + rows > (size_t)n * n ||
       (bias && (!wb || heads < 1 || heads > GRID_NB)) || !outAligned)
     return false;
@@ -856,15 +862,20 @@ inline bool gridInRun(const float* pair, bool pairBf16, const float* mask, const
   const unsigned tiles = bias ? (unsigned)((rows + TILE - 1) / TILE)
                               : (unsigned)((wEnd + TILE - 1) / TILE - wlo / TILE);
   if (tiles == 0) return true;
-#if LF_MFMATRI_BUILT && defined(MFMATRI_GRID_IN_STAGED)
-  static const unsigned slots = residentGroups(gridInStagedK<__hip_bfloat16>);
-  const unsigned grid = std::min(slots, tiles);
-  if (pairBf16)
-    gridInStagedK<__hip_bfloat16><<<grid, THREADS, 0, STREAM>>>(reinterpret_cast<const __hip_bfloat16*>(pair), rm, lnScale,
-                                                                lnOffset, packed, go);
-  else
-    gridInStagedK<float><<<grid, THREADS, 0, STREAM>>>(pair, rm, lnScale, lnOffset, packed, go);
-#elif LF_MFMATRI_BUILT
+#if LF_MFMATRI_BUILT && defined(MFMATRI_GRID_IN_STAGED) && LF_MFMATRI != 1
+  if (staged) {
+    static const unsigned slots = residentGroups(gridInStagedK<__hip_bfloat16>);
+    const unsigned grid = std::min(slots, tiles);
+    if (pairBf16)
+      gridInStagedK<__hip_bfloat16><<<grid, THREADS, 0, STREAM>>>(reinterpret_cast<const __hip_bfloat16*>(pair), rm,
+                                                                  lnScale, lnOffset, packed, go);
+    else
+      gridInStagedK<float><<<grid, THREADS, 0, STREAM>>>(pair, rm, lnScale, lnOffset, packed, go);
+    return true;
+  }
+#endif
+  // (the device passes that launch gridInK: every one built, except gfx950's when cf-af3 stages)
+#if LF_MFMATRI_BUILT && (!defined(MFMATRI_GRID_IN_STAGED) || !defined(__HIP_DEVICE_COMPILE__) || LF_MFMATRI == 1)
   static const unsigned slots = residentGroups(gridInK<__hip_bfloat16>);
   const unsigned grid = std::min(slots, tiles);
   if (pairBf16)
@@ -935,6 +946,7 @@ inline bool triInReady() { return false; }
 inline bool gridInReady() { return false; }
 inline bool triOutReady() { return false; }
 inline bool gridOutReady() { return false; }
+inline bool triBothGfx942(size_t) { return false; }
 template <class... A> inline bool triInRun(A&&...) { return false; }
 template <class... A> inline bool gridInRun(A&&...) { return false; }
 template <class... A> inline bool triOutRun(A&&...) { return false; }

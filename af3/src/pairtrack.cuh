@@ -1171,7 +1171,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
       return perSm >= 96 * 1024 && bf16Tensor();
     }();
-    bool narrowFused = C == 128 && !wide128 && triFusedFits<__nv_bfloat16>();
+    // (an MI300-series GPU: the matrix-core block below, whose kernels fit its 64 KB - trimul_mfma.cuh)
+    const bool mfma942 = C == 128 && HW == C && mfmatri::triBothGfx942(cs);
+    bool narrowFused = C == 128 && !wide128 && (triFusedFits<__nv_bfloat16>() || mfma942);
     // (384 and 512 channels - OpenDDE, IntelliFold-2 - too: their unfused triangle was the LN, a [C, 4C] GEMM, the gate,
     // the centre norm, two GEMMs and a gated add)
     bool wide = HW == C && (C == 256 || C == 384 || C == 512 || (C == 128 && !narrowFused)) && fitsSmem(wideTriFitsSmem(C));
@@ -1275,14 +1277,14 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       });
       return;
     }
-    if (HW == C && C == 128 && triFusedFits<__nv_bfloat16>()) {   // see fusedtriangle.cuh
+    if (HW == C && C == 128 && (triFusedFits<__nv_bfloat16>() || mfma942)) {   // see fusedtriangle.cuh
       half* t2 = scratch<half>("tri.t2whole", cs * C);
       // a, b and the contraction's product in bf16: f32's range at half the bytes (f16's
       // range is what overflowed), AF3's own activation precision
       __nv_bfloat16* ab = scratch<__nv_bfloat16>("tri.abf", cs * C);
       __nv_bfloat16* bb = scratch<__nv_bfloat16>("tri.bbf", cs * C);
       __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs * C);
-      // (an MI350-series GPU: both stages on the matrix cores' own layouts, trimul_mfma.cuh; the outgoing direction's
+      // (an MI300/MI350 GPU: both stages on the matrix cores' own layouts, trimul_mfma.cuh; the outgoing direction's
       // a and b written transposed, so that its contraction takes the incoming one's GEMM layout and hipBLASLt loads
       // one kernel library for the two, not two)
       const bool inMfma = mfmatri::triInReady() &&
@@ -1902,7 +1904,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // dev/af3.md; `f8a::gridIn8(pre, qkvg, pair, qkvgOut, n, 0, pairs, tr, wb, bias, heads, stride, tr && swapBias, kv8,
         // gateBias ? gateBias - 3 * C : nullptr, r0 * n, r0 * n + prs, C, 4 * Wd)` before each gridIn128 is the arm)
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
-        // (an MI350-series GPU: the input and output projections on the matrix cores' own layouts, trimul_mfma.cuh, in
+        // (an MI300/MI350 GPU: the input and output projections on the matrix cores' own layouts, trimul_mfma.cuh, in
         // their form: C 128, heads x head width 128, at most 16 heads, no e4m3 outputs; the input projection only where
         // the attention has no mask, see gridInRun)
         const bool mfmaIn = mfmatri::gridInReady() && !kv8 && C == 128 && Wd == 128 && heads <= 16;
@@ -2041,7 +2043,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     const float* keyMask = MASK_ALL_ONES ? nullptr : mask;
     bool done = false;
     if constexpr (std::is_same_v<T, half>) {
-      // (an MI350-series GPU, the template stack's 16-wide heads with no mask: flash_mfma.cuh's kernel on the matrix
+      // (an MI300/MI350 GPU, the template stack's 16-wide heads with no mask: flash_mfma.cuh's kernel on the matrix
       // cores' own layouts; it has no mask path)
       if (D == 16 && !keyMask && stride % 8 == 0 && mfmaa::templateReady()) {
         mfmaa::templateRun(qkvgOut, bias, stride, gathered, n, heads, rows, scale);

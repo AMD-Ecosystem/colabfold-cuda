@@ -37,8 +37,8 @@ namespace mfma256 {
 // (on the real activations the error against fp64 moved by under 1e-5 relative either way), so its products accumulate
 // through C; the output stage's f32 update starts each from zero.
 constexpr bool IN_ZERO = false, OUT_ZERO = true;
-// The device passes that hold the kernels: gfx950's (deviceOk() is gfx950's alone)
-#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx950__)
+// The device passes that hold the kernels: gfx950's and gfx942's (deviceOk() is theirs alone)
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx950__) || defined(__gfx942__)
 #define LF_MFMA256_BUILT 1
 #else
 #define LF_MFMA256_BUILT 0
@@ -75,14 +75,20 @@ inline bool deviceOk() {
     int d;
     hipDeviceProp_t p;
     CK(cudaGetDevice(&d)); CK(hipGetDeviceProperties(&p, d));
-    return !strncmp(p.gcnArchName, "gfx950", 6);
+    return !strncmp(p.gcnArchName, "gfx950", 6) || !strncmp(p.gcnArchName, "gfx942", 6);
   }();
   return ok;
 }
 
 #if LF_MFMA256_BUILT
 __device__ __forceinline__ f4v mma(h8v a, h8v b, f4v c) {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx942__)
+  // (no 32-deep instruction: two 16-deep ones over the lane's k slots 0-3 and 4-7, which A and B agree on)
+  const h4v alo = __builtin_shufflevector(a, a, 0, 1, 2, 3), ahi = __builtin_shufflevector(a, a, 4, 5, 6, 7);
+  const h4v blo = __builtin_shufflevector(b, b, 0, 1, 2, 3), bhi = __builtin_shufflevector(b, b, 4, 5, 6, 7);
+  c = __builtin_amdgcn_mfma_f32_16x16x16f16(alo, blo, c, 0, 0, 0);
+  return __builtin_amdgcn_mfma_f32_16x16x16f16(ahi, bhi, c, 0, 0, 0);
+#elif defined(__HIP_DEVICE_COMPILE__)
   return __builtin_amdgcn_mfma_f32_16x16x32_f16(a, b, c, 0, 0, 0);
 #else
   return c;   // (the host pass: never run)

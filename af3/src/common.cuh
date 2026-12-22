@@ -106,19 +106,19 @@ struct ProcessSettings {
   bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
   bool f32 = false;              // --f32 (left in argv for the port's parser): the float32 reference arm - no FP8 form
 #if defined(__HIP__)
-  bool noMfmaAttn = false;       // --no-mfma-attn: flashGrid2R for the grid attention on gfx950 too (flash_mfma.cuh)
-  bool noMfmaTransition = false; // --no-mfma-transition: fusedTransitionK for the pair transition on gfx950 too
+  bool noMfmaAttn = false;       // --no-mfma-attn: flashGrid2R for the grid attention on gfx942/950 too (flash_mfma.cuh)
+  bool noMfmaTransition = false; // --no-mfma-transition: fusedTransitionK for the pair transition on gfx942/950 too
                                  // (transition_mfma.cuh)
-  bool noMfmaTokenAttn = false;  // --no-mfma-token-attn: flashGridHalf for the diffusion token attention on gfx950 too
+  bool noMfmaTokenAttn = false;  // --no-mfma-token-attn: flashGridHalf for the diffusion token attention on gfx942/950 too
                                  // (flash_mfma.cuh)
   // and the triangle layers' projections (trimul_mfma.cuh): --no-mfma-trimul-in keeps triInK for the triangle
   // multiplication's input, --no-mfma-trimul-out triOutPK for its output, --no-mfma-grid-in and --no-mfma-grid-out
-  // gridInK and gridOutK for the grid attention's input and output projections, on gfx950 too
+  // gridInK and gridOutK for the grid attention's input and output projections, on gfx942/950 too
   bool noMfmaTriIn = false, noMfmaTriOut = false, noMfmaGridIn = false, noMfmaGridOut = false;
-  bool noMfmaTmplAttn = false;   // --no-mfma-tmpl-attn: flashGridHalf for the template stack's triangle attention on gfx950
-                                 // too (flash_mfma.cuh)
-  bool noMfmaLnHeads = false;    // --no-mfma-ln-heads: lnHeadsK for the single track's pair-logit projection on gfx950 too
-                                 // (lnheads_mfma.cuh)
+  bool noMfmaTmplAttn = false;   // --no-mfma-tmpl-attn: flashGridHalf for the template stack's triangle attention on
+                                 // gfx942/950 too (flash_mfma.cuh)
+  bool noMfmaLnHeads = false;    // --no-mfma-ln-heads: lnHeadsK for the single track's pair-logit projection on gfx942/950
+                                 // too (lnheads_mfma.cuh)
 #endif
 };
 inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)

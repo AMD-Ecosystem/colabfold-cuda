@@ -2070,7 +2070,7 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
 
       if constexpr (D == 32) {
         if (!flashRegStaged()) { flashGridHalfAt<D, 4, 48>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias); break; }
-        // (an MI350-series GPU: flash_mfma.cuh's kernel on the matrix cores' own layouts)
+        // (an MI300/MI350 GPU: flash_mfma.cuh's kernel on the matrix cores' own layouts)
         if (!mask && !qBias && mfmaa::ready()) { mfmaa::gridRun(qkvg, bias, stride, out, n, heads, rows, scale); break; }
         if (!mask && flash2R1Strided(qkvg, bias, stride, out, n, heads, rows, scale, qBias)) break;
       }

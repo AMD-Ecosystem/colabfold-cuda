@@ -996,7 +996,7 @@ inline void lnHeads128(const float* x, const std::string& scale, const std::stri
                        float* out, size_t rows, const float* rowBias = nullptr) {
   lnHeadsRaw<N, C>(x, W(scale), W(offset), Wh(w), out, rows, nullptr, 0, 0, 0, false, 0, nullptr, rowBias);
 }
-// lnHeads128 on the matrix cores where that applies (gfx950: lnheads_mfma.cuh), for AF3's single track alone
+// lnHeads128 on the matrix cores where that applies (gfx950, gfx942: lnheads_mfma.cuh), for AF3's single track alone
 template <int N, int C = 128>
 inline void lnHeads128Mfma(const float* x, const std::string& scale, const std::string& offset, const std::string& w,
                            float* out, size_t rows, const float* rowBias = nullptr) {

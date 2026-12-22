@@ -841,7 +841,7 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
                              PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                              P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
     return;
-  // ...on MI350 (gfx950) its form for the matrix cores' own layouts (af3/src/transition_mfma.cuh), unless
+  // ...on MI300/MI350 (gfx942/950) its form for the matrix cores' own layouts (af3/src/transition_mfma.cuh), unless
   // --no-mfma-transition
   if (FAST && C == 128 && mfmat::ready() &&
       mfmat::transitionReluRun(x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
@@ -1067,7 +1067,7 @@ __global__ void opmPackTbfK(const half* __restrict__ T, const float* __restrict_
 // deepest alignment it takes.
 inline constexpr int OPM_SHALLOW = 128;
 #include "../../af3/src/tricontract.cuh"   // (bf16Gemms: past 1e10 multiply-adds a channel, the one-channel pick; fp8GemmTN)
-#include "../../af3/src/trimul_mfma.cuh"   // (an MI350-series GPU: the triangle layers' projections on the matrix cores)
+#include "../../af3/src/trimul_mfma.cuh"   // (an MI300/MI350 GPU: the triangle layers' projections on the matrix cores)
 // the deep contraction's operands transposed to [L*O][Sp], the rows contiguous (the one layout an FP8 GEMM takes), e4m3,
 // the rows past rowsN zero
 __global__ void opmToF8K(const half* in, __nv_fp8_e4m3* out, int rowsN, int Sp, int LO) {
@@ -1954,7 +1954,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   // 2.5x its time, flash8 no faster than the f16 kernel's five key tiles - and is level at 261, 729 -> 662 at 522)
   const bool f8 = w.Dp == 32 && !mask && fp8Attn() && L >= 256;
   const size_t f8Row = f8 ? (size_t)3 * Wp : 0;            // (k8, v8 and the transposed v: bytes an element)
-  // (an MI350-series GPU, an f32 pair, 128-wide heads: the input and output projections on the matrix cores' own layouts,
+  // (an MI300/MI350 GPU, an f32 pair, 128-wide heads: the input and output projections on the matrix cores' own layouts,
   // trimul_mfma.cuh; the gate's bias is qkvgBias's last C; gridInRun declines a masked attention, as in cf-af3)
   const bool mfmaIn = C == 128 && Wp == C && H <= 16 && !f8 && !PAIR16 && mfmatri::gridInReady();
   const bool mfmaOut = C == 128 && Wp == C && !PAIR16 && mfmatri::gridOutReady();

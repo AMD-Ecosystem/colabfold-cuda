@@ -934,8 +934,8 @@ inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string
 }
 
 // The token attention of block b: af3's flash kernel (the query bias, QK^T, the pair bias, the softmax, PV and the gate),
-// on an MI350-series GPU (gfx950) the kernel on the matrix cores' own layouts that af3's diffusion takes (flash_mfma.cuh;
-// one GPU's whole query range, head width 48), unless --no-mfma-token-attn
+// on an MI300/MI350 GPU (gfx942/950) the kernel on the matrix cores' own layouts that af3's diffusion takes
+// (flash_mfma.cuh; one GPU's whole query range, head width 48), unless --no-mfma-token-attn
 inline void tokenAttention(const Denoiser& d, const half* qh, half* oh, int b, int D, const float* qBias) {
   const int T = d.T, Hh = d.heads;
   const float scale = 1.f / sqrtf((float)D);

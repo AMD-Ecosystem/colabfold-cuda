@@ -32,8 +32,8 @@
 // The same kernel runs the diffusion transformer's token attention (tokenRun): head width 48, the query bias added to
 // Q before its rounding to f16, the samples as grid rows sharing one bias. A 48-wide head is a k = 32 product over
 // d 0..31 and a k = 16 one over d 32..47 (lane (p, g) holding d 32 + 4g ..+ 3), into the same accumulator. On gfx942
-// and gfx90a, which have no k = 32 instruction, each k = 32 product would be two k = 16 ones; tokenRun is built for
-// gfx950 only until it has run on those.
+// and gfx90a, which have no k = 32 instruction, each k = 32 product is two k = 16 ones (mfma16x16x32). The kernels are
+// built for gfx950 and gfx942 (MI300 series); gfx90a is left out until they have run on its hardware.
 #pragma once
 #if defined(__HIP__)
 #include <climits>
@@ -43,6 +43,12 @@ namespace mfmaa {
 #define LF_MFMAA 1
 #else
 #define LF_MFMAA 0
+#endif
+// The device passes that hold the kernels (LF_MFMAA selects the k = 32 instruction within them)
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx950__) || defined(__gfx942__))
+#define LF_MFMAA_BUILT 1
+#else
+#define LF_MFMAA_BUILT 0
 #endif
 
 typedef _Float16 half4v __attribute__((ext_vector_type(4)));
@@ -423,36 +429,24 @@ __global__ void __launch_bounds__(C::THREADS) gridK(const _Float16* __restrict__
   }
 }
 
-// whether gridRun takes this process's unmasked 32-wide grid attention: an MI350-series GPU (gfx950), unless
-// --no-mfma-attn keeps flashGrid2R
-inline bool ready() {
+// whether this process's GPU is one the kernels are built for (LF_MFMAA_BUILT): an MI350-series (gfx950) or MI300-series
+// (gfx942) GPU
+inline bool builtFor() {
   static const bool on = [] {
-    if (proc().noMfmaAttn) return false;
     int d; hipDeviceProp_t p; CK(cudaGetDevice(&d)); CK(hipGetDeviceProperties(&p, d));
-    return !strncmp(p.gcnArchName, "gfx950", 6);
+    return !strncmp(p.gcnArchName, "gfx950", 6) || !strncmp(p.gcnArchName, "gfx942", 6);
   }();
   return on;
 }
-// whether tokenRun takes this process's diffusion token attention: an MI350-series GPU (gfx950), unless
-// --no-mfma-token-attn keeps flashGridHalf
-inline bool tokenReady() {
-  static const bool on = [] {
-    if (proc().noMfmaTokenAttn) return false;
-    int d; hipDeviceProp_t p; CK(cudaGetDevice(&d)); CK(hipGetDeviceProperties(&p, d));
-    return !strncmp(p.gcnArchName, "gfx950", 6);
-  }();
-  return on;
-}
-// whether templateRun takes this process's template stack attention: an MI350-series GPU (gfx950), unless
-// --no-mfma-tmpl-attn keeps flashGridHalf
-inline bool templateReady() {
-  static const bool on = [] {
-    if (proc().noMfmaTmplAttn) return false;
-    int d; hipDeviceProp_t p; CK(cudaGetDevice(&d)); CK(hipGetDeviceProperties(&p, d));
-    return !strncmp(p.gcnArchName, "gfx950", 6);
-  }();
-  return on;
-}
+// whether gridRun takes this process's unmasked 32-wide grid attention: builtFor(), unless --no-mfma-attn keeps
+// flashGrid2R
+inline bool ready() { return !proc().noMfmaAttn && builtFor(); }
+// whether tokenRun takes this process's diffusion token attention: builtFor(), unless --no-mfma-token-attn keeps
+// flashGridHalf
+inline bool tokenReady() { return !proc().noMfmaTokenAttn && builtFor(); }
+// whether templateRun takes this process's template stack attention: builtFor(), unless --no-mfma-tmpl-attn keeps
+// flashGridHalf
+inline bool templateReady() { return !proc().noMfmaTmplAttn && builtFor(); }
 // The launches of rows grid rows of C's kernel: launch(first row, rows) for each, a launch's work-items below 2^32
 template <class C, class Launch>
 void launchRows(const char* what, int n, int heads, int stride, size_t rows, Launch launch) {
@@ -476,7 +470,7 @@ inline void gridRun(const half* qkvg, const half* bias, int stride, half* out, i
   using C = GridConfig;
   const size_t rowStride = 4 * (size_t)heads * C::D;
   launchRows<C>("gridRun", n, heads, stride, rows, [&](size_t at, size_t r, unsigned blocks) {
-#if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAA     // (no other target's device code holds the kernel)
+#if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAA_BUILT     // (no other target's device code holds the kernel)
     gridK<C><<<blocks, C::THREADS, 0, STREAM>>>(
       reinterpret_cast<const _Float16*>(qkvg + at * n * rowStride), reinterpret_cast<const _Float16*>(bias), stride,
       reinterpret_cast<_Float16*>(out + at * n * heads * C::D), n, heads, (int)r, scale * LOG2E);
@@ -490,7 +484,7 @@ inline void tokenRun(const half* qkvg, const half* bias, int stride, const float
   using C = TokenConfig;
   const size_t rowStride = 4 * (size_t)heads * C::D;
   launchRows<C>("tokenRun", n, heads, stride, rows, [&](size_t at, size_t r, unsigned blocks) {
-#if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAA     // (no other target's device code holds the kernel)
+#if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAA_BUILT     // (no other target's device code holds the kernel)
     const auto* q = reinterpret_cast<const _Float16*>(qkvg + at * n * rowStride);
     const auto* b = reinterpret_cast<const _Float16*>(bias);
     auto* o = reinterpret_cast<_Float16*>(out + at * n * heads * C::D);
@@ -506,7 +500,7 @@ template <class C = TemplateConfig>
 void templateRun(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale) {
   const size_t rowStride = 4 * (size_t)heads * C::D;
   launchRows<C>("templateRun", n, heads, stride, rows, [&](size_t at, size_t r, unsigned blocks) {
-#if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAA     // (no other target's device code holds the kernel)
+#if !defined(__HIP_DEVICE_COMPILE__) || LF_MFMAA_BUILT     // (no other target's device code holds the kernel)
     gridK<C><<<blocks, C::THREADS, 0, STREAM>>>(
       reinterpret_cast<const _Float16*>(qkvg + at * n * rowStride), reinterpret_cast<const _Float16*>(bias), stride,
       reinterpret_cast<_Float16*>(out + at * n * heads * C::D), n, heads, (int)r, scale * LOG2E);

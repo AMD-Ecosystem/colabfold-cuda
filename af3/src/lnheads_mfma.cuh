@@ -84,16 +84,9 @@ inline const _Float16* packedHeads(const half* w) {
   return packs[w] = out;
 }
 
-// whether this process's pair-logit projection takes lnHeadsRun: an MI350-series GPU (gfx950), unless --no-mfma-ln-heads
-// keeps lnHeadsK. (See LF_MFMAT_BUILT.)
-inline bool lnHeadsReady() {
-  static const bool on = [] {
-    if (proc().noMfmaLnHeads) return false;
-    int d; hipDeviceProp_t p; CK(cudaGetDevice(&d)); CK(hipGetDeviceProperties(&p, d));
-    return !strncmp(p.gcnArchName, "gfx950", 6);
-  }();
-  return on;
-}
+// whether this process's pair-logit projection takes lnHeadsRun: mfmat::builtFor(), unless --no-mfma-ln-heads keeps
+// lnHeadsK
+inline bool lnHeadsReady() { return !proc().noMfmaLnHeads && builtFor(); }
 // lnHeadsRaw's form without biasOut (C 128, 16 heads) on the matrix cores; false where it does not apply
 template <int N, int CIN>
 inline bool lnHeadsRun(const float* x, const float* lnScale, const float* lnOffset, const half* w, float* out, size_t rows,
