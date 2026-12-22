@@ -62,6 +62,17 @@ inline cudaError_t lfDeviceSynchronize() { std::lock_guard<std::recursive_mutex>
 template <class T> inline cudaError_t lfMalloc(T** p, size_t n) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return cudaMalloc(p, n); }
 template <class T> inline cudaError_t lfMallocHost(T** p, size_t n) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return cudaMallocHost(p, n); }
 inline cudaError_t lfFreeHost(void* p) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return cudaFreeHost(p); }
+#if defined(__HIP__)
+// HIP: a synchronous copy or memset on one thread also breaks another thread's capture, per-thread default stream or
+// not (the capturing thread's next launch fails with "operation failed due to a previous error during capture"):
+// af2's --multi lost a lane in 21 of 60 runs on an MI355X. They wait for the capture as the calls above do
+inline hipError_t lfMemcpy(void* d, const void* s, size_t n, hipMemcpyKind k) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return hipMemcpy(d, s, n, k); }
+inline hipError_t lfMemset(void* d, int v, size_t n) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return hipMemset(d, v, n); }
+#undef cudaMemcpy
+#define cudaMemcpy lfMemcpy
+#undef cudaMemset
+#define cudaMemset lfMemset
+#endif
 // ...and each thread's job log: serveJobs points a job's output at its log by dup2 on the process's stdout and stderr,
 // which threads cannot share; under --multi it sets lfio::log instead, and the AF2 build reads stdout, stderr and
 // printf through it (af2/src/af2.cu). Elsewhere nothing reads it
