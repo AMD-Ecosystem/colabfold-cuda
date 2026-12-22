@@ -32,6 +32,7 @@
 #if defined(__HIP__)
 #include <climits>
 #include <map>
+#include <type_traits>
 
 namespace mfmatri {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx950__)
@@ -290,6 +291,15 @@ __device__ __forceinline__ uint32_t packF16(float lo, float hi) {
   __builtin_memcpy(&w, &h, sizeof(w));
   return w;
 }
+// a and b as the contraction takes them: bf16, or f16 (AlphaFold 2's f16 operands into an f32 product)
+template <class AT>
+__device__ __forceinline__ uint32_t packOperand(float lo, float hi) {
+  if constexpr (std::is_same_v<AT, _Float16>) {
+    return packF16(lo, hi);
+  } else {
+    return packBf16(lo, hi);
+  }
+}
 // two packed words to 8-byte-aligned memory
 __device__ __forceinline__ void store2(void* p, uint32_t lo, uint32_t hi) {
   const uint32_t w[2] = {lo, hi};
@@ -317,10 +327,10 @@ struct TriInBias {
 };
 
 // triInK's 16-row block for this wavefront: its five tiles' products (plus their biases, with BIAS) and their stores
-template <bool BIAS, class PL>
+template <bool BIAS, class PL, class AT>
 __device__ __forceinline__ void triInBlock(const PL& pl, const half8v (&w)[TILES][KB], const TriInBias& bv,
                                            const _Float16* xs, const float* ms, int rb, unsigned q0, size_t cs,
-                                           __hip_bfloat16* a, __hip_bfloat16* b, _Float16* t2) {
+                                           AT* a, AT* b, _Float16* t2) {
   const int lane = threadIdx.x & (WAVE - 1), p = lane & 15, g = lane >> 4, wave = threadIdx.x / WAVE;
   half8v x[KB];
   blockOperands(xs, rb, x);
@@ -345,8 +355,8 @@ __device__ __forceinline__ void triInBlock(const PL& pl, const half8v (&w)[TILES
 #pragma unroll
   for (int i = 0; i < 4; ++i) { va[i] = gated(acc[0][i], acc[2][i], mv[i]); vb[i] = gated(acc[1][i], acc[3][i], mv[i]); }
   const size_t at = (size_t)(16 * wave + p) * cs + q0 + 16 * rb + 4 * g;
-  store2(a + at, packBf16(va[0], va[1]), packBf16(va[2], va[3]));
-  store2(b + at, packBf16(vb[0], vb[1]), packBf16(vb[2], vb[3]));
+  store2(a + at, packOperand<AT>(va[0], va[1]), packOperand<AT>(va[2], va[3]));
+  store2(b + at, packOperand<AT>(vb[0], vb[1]), packOperand<AT>(vb[2], vb[3]));
   store2(t2 + (size_t)pl.t2Row(q0 + 16 * rb + p) * C + 16 * wave + 4 * g, packF16(acc[4][0], acc[4][1]),
          packF16(acc[4][2], acc[4][3]));
 }
@@ -374,7 +384,7 @@ __device__ __forceinline__ void triInBlock(const PL& pl, const half8v (&w)[TILES
     if (tile + gridDim.x < tiles) rows.load(pair, pl, (tile + gridDim.x) * ROWS);                                                 \
     __syncthreads();                                                                                                              \
 _Pragma("unroll 1")                                                                                                               \
-    for (int rb = 0; rb < ROW_BLOCKS && q0 + 16 * rb < cs; ++rb) triInBlock<BIAS>(pl, w, bv, xs[buf], ms[buf], rb, q0, cs, a, b, t2); \
+    for (int rb = 0; rb < ROW_BLOCKS && q0 + 16 * rb < cs; ++rb) triInBlock<BIAS, PL>(pl, w, bv, xs[buf], ms[buf], rb, q0, cs, a, b, t2); \
   }                                                                                                                               \
 
 template <class PT, class PL = Plane>
@@ -385,11 +395,11 @@ __global__ void __launch_bounds__(THREADS) triInK(const PT* __restrict__ pair, c
   const float* bias = nullptr;
   MFMATRI_TRI_IN_BODY
 }
-// triInK with AlphaFold 2's biases: bias [5C] as triInRaw takes it (TriInBias)
-template <class PT, class PL = Plane>
+// triInK with AlphaFold 2's biases: bias [5C] as triInRaw takes it (TriInBias), and a and b in AT, bf16 or f16
+template <class PT, class PL, class AT>
 __global__ void __launch_bounds__(THREADS) triInBiasK(const PT* __restrict__ pair, const float* __restrict__ mask, PL pl,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const _Float16* __restrict__ packed,
-    __hip_bfloat16* __restrict__ a, __hip_bfloat16* __restrict__ b, _Float16* __restrict__ t2,
+    AT* __restrict__ a, AT* __restrict__ b, _Float16* __restrict__ t2,
     const float* __restrict__ bias) {
   constexpr bool BIAS = true;
   MFMATRI_TRI_IN_BODY
@@ -597,7 +607,8 @@ struct Pair4<float> {
 };
 
 // triOutK's body, a macro so that AF3's triOutK compiles to the code it had before triOutBiasK (whose name and
-// parameters a template parameter would change); the kernel defines BIAS and bias
+// parameters a template parameter would change); the kernel defines BIAS, bias and the product's type TP (bf16, or
+// AlphaFold 2's f32)
 #define MFMATRI_TRI_OUT_BODY \
   __shared__ float raw[OUT_ROWS * LDR];                                                                            \
   __shared__ alignas(16) _Float16 xs[OUT_ROWS * LDX];   /* (read and written 16 bytes at a time) */                \
@@ -615,8 +626,8 @@ _Pragma("unroll")                                                               
   if constexpr (BIAS) load4f(ob, bias + 16 * wave + 4 * g);                                                        \
   /* this thread's share of a tile's product: channel ch, rows r16 .. r16 + 15 */                                  \
   const int ch = threadIdx.x / 4, r16 = 16 * (threadIdx.x % 4);                                                    \
-  const __hip_bfloat16* src = prod + (size_t)ch * cs + r16;                                                        \
-  Slice16<__hip_bfloat16> next;                                                                                    \
+  const TP* src = prod + (size_t)ch * cs + r16;                                                                    \
+  Slice16<TP> next;                                                                                                \
   unsigned tile = blockIdx.x;                                                                                      \
   if (tile < tiles) next.load(src + (size_t)tile * OUT_ROWS);                                                      \
   for (; tile < tiles; tile += gridDim.x) {                                                                        \
@@ -678,11 +689,12 @@ __global__ void __launch_bounds__(THREADS) triOutK(const __hip_bfloat16* __restr
     PT* __restrict__ pair) {
   constexpr bool BIAS = false;
   const float* bias = nullptr;
+  using TP = __hip_bfloat16;
   MFMATRI_TRI_OUT_BODY
 }
-// triOutK with AlphaFold 2's output projection bias ([C])
-template <class PT>
-__global__ void __launch_bounds__(THREADS) triOutBiasK(const __hip_bfloat16* __restrict__ prod,
+// triOutK with AlphaFold 2's output projection bias ([C]), the product bf16 or f32
+template <class PT, class TP>
+__global__ void __launch_bounds__(THREADS) triOutBiasK(const TP* __restrict__ prod,
     const _Float16* __restrict__ t2, Plane pl, const float* __restrict__ cnScale, const float* __restrict__ cnOffset, const _Float16* __restrict__ packed,
     PT* __restrict__ pair, const float* __restrict__ bias) {
   constexpr bool BIAS = true;
@@ -813,21 +825,23 @@ inline bool triInRun(const float* pair, bool pairBf16, const float* mask, const 
 #endif
   return true;
 }
-// ...and its AlphaFold 2 form (triInRaw<bf16, true>: bias [5C] as triInRaw takes it)
+// ...and its AlphaFold 2 form (triInRaw<bf16, true>: bias [5C] as triInRaw takes it), a and b bf16 or f16 (half)
 // (templates, so that the biased kernels are instantiated only where they are called)
-template <class PT>
+template <class PT, class AH>
 inline bool triInRunBiased(const PT* pair, const float* mask, const float* lnScale, const float* lnOffset,
-                           const half* wpg, const half* wg, const float* bias, __hip_bfloat16* a, __hip_bfloat16* b,
+                           const half* wpg, const half* wg, const float* bias, AH* a, AH* b,
                            half* t2, int n, int np, size_t cs, bool tr = false) {
+  using AT = std::conditional_t<std::is_same_v<AH, half>, _Float16, __hip_bfloat16>;
   if (n <= 0 || np % 8 || np < n || cs != (size_t)np * np || cs + ROWS > INT_MAX || !bias) return false;
   const _Float16* packed = packedWeights<TRI_IN>(wpg, wg);
   const unsigned tiles = (unsigned)((cs + ROWS - 1) / ROWS);
 #if LF_MFMATRI_BUILT
   auto launch = [&](auto pl) {
     using PL = decltype(pl);
-    static const unsigned slots = residentGroups(triInBiasK<PT, PL>);
-    triInBiasK<PT, PL><<<std::min(slots, tiles), THREADS, 0, STREAM>>>(
-        pair, mask, pl, lnScale, lnOffset, packed, a, b, reinterpret_cast<_Float16*>(t2), bias);
+    static const unsigned slots = residentGroups(triInBiasK<PT, PL, AT>);
+    triInBiasK<PT, PL, AT><<<std::min(slots, tiles), THREADS, 0, STREAM>>>(
+        pair, mask, pl, lnScale, lnOffset, packed, reinterpret_cast<AT*>(a), reinterpret_cast<AT*>(b),
+        reinterpret_cast<_Float16*>(t2), bias);
   };
   if (tr) launch(PlaneT{n, np});
   else launch(Plane{n, np});
@@ -905,17 +919,17 @@ inline bool triOutRun(const __hip_bfloat16* prod, const float* cnScale, const fl
 #endif
   return true;
 }
-// ...and its AlphaFold 2 form (triOutRaw<bf16, true>: the output projection's bias [C])
-template <class PT>
-inline bool triOutRunBiased(const __hip_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* wout,
+// ...and its AlphaFold 2 form (triOutRaw<bf16, true>: the output projection's bias [C]), the product bf16 or f32
+template <class PT, class TP>
+inline bool triOutRunBiased(const TP* prod, const float* cnScale, const float* cnOffset, const half* wout,
                             const float* bias, const half* t2, PT* pair, int n, int np, size_t cs) {
   if (n <= 0 || np % 8 || np < n || cs != (size_t)np * np || cs > INT_MAX || !bias) return false;
   const _Float16* packed = packedWeights<TRI_OUT>(wout, wout);
   const Plane pl{n, np};
   const unsigned tiles = (unsigned)(cs / OUT_ROWS);
 #if LF_MFMATRI_BUILT
-  static const unsigned slots = residentGroups(triOutBiasK<PT>);
-  triOutBiasK<PT><<<std::min(slots, tiles), THREADS, 0, STREAM>>>(
+  static const unsigned slots = residentGroups(triOutBiasK<PT, TP>);
+  triOutBiasK<PT, TP><<<std::min(slots, tiles), THREADS, 0, STREAM>>>(
       prod, reinterpret_cast<const _Float16*>(t2), pl, cnScale, cnOffset, packed, pair, bias);
 #endif
   return true;
@@ -942,6 +956,7 @@ inline bool gridOutRun(const half* gathered, const half* wout, const float* ob, 
 }  // namespace mfmatri
 #else
 namespace mfmatri {     // (NVIDIA GPUs: never taken)
+inline bool gfx950() { return false; }
 inline bool triInReady() { return false; }
 inline bool gridInReady() { return false; }
 inline bool triOutReady() { return false; }

@@ -1723,40 +1723,35 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
                                  PH(T + "/output_projection/weights", blk), t2, dst, L, Lp, P(T + "/output_projection/bias", blk), {}, w.wout);
     return;
   }
-  if (FAST && C == 128 && triFusedFits<__nv_bfloat16>()) {
+  // (an MI350-series GPU takes the f16 operands and f32 product of the form below this one, at any length: with a, b
+  // and the product in bf16 its fold missed the oracle's atom bound on three inputs, on this block's kernels and on
+  // the matrix cores' alike, the pair twice as far from the float32 reference's)
+  const bool f16Tri = mfmatri::gfx950();
+  if (FAST && C == 128 && !f16Tri && triFusedFits<__nv_bfloat16>()) {
     // af3's fused kernels (fast.cuh, triFusedWeights): LN, the gated projections and the gating
     // linear in one kernel, AF2's contraction, then the centre norm, the output projection and the gate
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     TriFused w = triFusedWeights(T, blk, C);
     __nv_bfloat16* a = scratch<__nv_bfloat16>("ftri.abf", plane * C); __nv_bfloat16* b = scratch<__nv_bfloat16>("ftri.bbf", plane * C);
     half* t2 = scratch<half>("ftri.t2", plane * C);
-    // (an MI350-series GPU, an f32 pair: both stages on the matrix cores' own layouts, trimul_mfma.cuh; the outgoing
-    // direction's a and b written transposed, so that its contraction takes the incoming one's GEMM layout and
-    // hipBLASLt loads one kernel library for the two, not two)
-    const bool inMfma = !PAIR16 && mfmatri::triInReady() &&
-      mfmatri::triInRunBiased(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wpg,
-                              PH(T + "/gating_linear/weights", blk), w.bias, a, b, t2, L, Lp, plane, outgoing);
-    const bool trAB = inMfma && outgoing;
-    if (!inMfma && !triInSets(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wt, a, b, t2, L, Lp, plane, w.bias))
+    if (!triInSets(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wt, a, b, t2, L, Lp, plane, w.bias))
       triInRaw<__nv_bfloat16, true>(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk),
                                     w.wpg, PH(T + "/gating_linear/weights", blk), w.bias, a, b, t2, L, Lp, plane);
     __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.pbf", plane * C);
-    triContractBf16(outgoing && !trAB, Lp, plane, C, 1.f, trAB ? b : a, trAB ? a : b, prod);
-    const bool outMfma = !PAIR16 && mfmatri::triOutReady() &&
-      mfmatri::triOutRunBiased(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                               PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, dst, L, Lp, plane);
-    if (!outMfma && !triOutSets(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, dst, L, Lp, plane))
+    triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod);
+    if (!triOutSets(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                    PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, dst, L, Lp, plane))
       triOutRaw<__nv_bfloat16, true>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
                                      PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, dst, L, Lp,
                                      plane);
     return;
   }
-  // a T4, where neither fused form above fits (the output kernel holds the whole 128 x 128 weight, 71 KB):
+  // a T4, where neither fused form above fits (the output kernel holds the whole 128 x 128 weight, 71 KB), and an
+  // MI350-series GPU (f16Tri, where the matrix cores' own kernels take the two stages - trimul_mfma.cuh):
   // af3's streaming triangle kernels at 128 channels, biased, the weight 16 columns a stage, MT=2 (two 16-row
   // tiles a warp, 128 rows a block; XROUNDS=2 -> 25.0 KB, 2 blocks/SM in 64 KB), and the contraction f16
   // into f32 (no bf16 MMA there) cleanly into triangleOutRun (32.0 KB, 2 blocks/SM in 64 KB)
-  if (FAST && C == 128 && L >= AF2_WIDE_L &&
+  if (FAST && C == 128 && (L >= AF2_WIDE_L || f16Tri) &&
       fitsSmem(std::max(triIn256Smem<half>(128, 4, 2, 2), triangleOutSmem<128, 4, float, 32, float>()))) {
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     TriFused w = triFusedWeights(T, blk, C);
@@ -1764,6 +1759,14 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     half* a = scratch<half>("ftri.a", plane * C); half* b = scratch<half>("ftri.b", plane * C);
     half* t2 = scratch<half>("ftri.t2", plane * C);
     const size_t smem = triIn256Smem<half>(128, 4, 2, 2);
+    // (an MI350-series GPU, an f32 pair: both stages on the matrix cores' own layouts, trimul_mfma.cuh; the outgoing
+    // direction's a and b written transposed, so that its contraction takes the incoming one's GEMM layout and
+    // hipBLASLt loads one kernel library for the two, not two)
+    const bool inMfma = f16Tri && !PAIR16 && mfmatri::triInReady() &&
+      mfmatri::triInRunBiased(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wpg,
+                              PH(T + "/gating_linear/weights", blk), w.bias, a, b, t2, L, Lp, plane, outgoing);
+    const bool trAB = inMfma && outgoing;
+    if (!inMfma)
     WITH_PAIR_T(
       static LF_TLS bool attr = false;
       if (!attr) { smemAttr((triIn256K<128, 4, half, 2, true, PT, 2>), (int)smem); attr = true; }
@@ -1771,12 +1774,17 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
         pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), wt, a, b, t2, L, Lp, plane, w.bias));
     float* prod = scratch<float>("ftri.prod", plane * C);
     const float one = 1.f, zero = 0.f;
-    if (outgoing)
+    if (outgoing && !trAB)
       CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_T, CUBLAS_OP_N, Lp, Lp, Lp, &one, b, CUDA_R_16F, Lp, plane, a, CUDA_R_16F, Lp,
                                     plane, &zero, prod, CUDA_R_32F, Lp, plane, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     else
-      CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, Lp, Lp, Lp, &one, a, CUDA_R_16F, Lp, plane, b, CUDA_R_16F, Lp,
-                                    plane, &zero, prod, CUDA_R_32F, Lp, plane, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, Lp, Lp, Lp, &one, trAB ? b : a, CUDA_R_16F, Lp, plane,
+                                    trAB ? a : b, CUDA_R_16F, Lp, plane, &zero, prod, CUDA_R_32F, Lp, plane, C,
+                                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    if (f16Tri && !PAIR16 && mfmatri::triOutReady() &&
+        mfmatri::triOutRunBiased(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                                 PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, dst, L, Lp, plane))
+      return;
     triangleOutRun<128, 4, float>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
                                   PH(T + "/output_projection/weights", blk), t2, dst, L, Lp, P(T + "/output_projection/bias", blk), {}, w.wout);
     return;

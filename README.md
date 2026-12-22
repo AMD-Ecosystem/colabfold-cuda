@@ -102,9 +102,11 @@ bash build.sh bioemu2 rfd4p msap    # the others, by name, when you want them
   MI300X the kernels take about a twentieth to a third of the generic kernels' time. Its 64 KB of shared memory a
   workgroup fits none of the generic fused triangle multiplication kernels at 128 channels, so there
   `--no-mfma-trimul-in` or `--no-mfma-trimul-out` keeps the generic kernels for both of `cf-af3`'s stages, and
-  `cf-af2`'s triangle multiplication keeps its generic kernels, whose f16 operands and float32 product track the
-  float32 reference more closely than the bf16 ones of the matrix-core form. `cf-af3`'s triangle attention input
-  projection there takes the form `cf-af2` uses.
+  `cf-af2`'s triangle multiplication keeps its generic kernels. `cf-af3`'s triangle attention input projection there
+  takes the form `cf-af2` uses. On both, `cf-af2`'s triangle multiplication contracts f16 operands into a float32
+  product (on an MI350, on the matrix-core kernels and on the generic ones the two switches keep): with bf16
+  operands and a bf16 product its folds missed the float32 reference's atom bound on three of the eight oracle
+  inputs on an MI355X.
   `--profile` reads rocprofiler-sdk (`librocprofiler-sdk.so.1`, in the same wheels) in place of CUPTI.
 - On Google Colab, `bash colab_setup.sh --accept-model-terms=alphafold3` builds `cf-af3`, `cf-af2` and `cf-ef2` and
   fetches their weights in one step. The flag accepts AlphaFold 3's terms (below): without it the build completes
