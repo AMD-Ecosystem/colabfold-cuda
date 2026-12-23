@@ -65,13 +65,26 @@ inline cudaError_t lfFreeHost(void* p) { std::lock_guard<std::recursive_mutex> l
 #if defined(__HIP__)
 // HIP: a synchronous copy or memset on one thread also breaks another thread's capture, per-thread default stream or
 // not (the capturing thread's next launch fails with "operation failed due to a previous error during capture"):
-// af2's --multi lost a lane in 21 of 60 runs on an MI355X. They wait for the capture as the calls above do
+// af2's --multi lost a lane in 21 of 60 runs on an MI355X. Two more are themselves refused while any other thread
+// captures (the capture goes on): hipFreeAsync ("operation not permitted when stream is capturing"), which ended --multi
+// where one thread's capture began between another's device synchronisation and the free after it, and the creation of
+// a hipBLASLt handle (its copy on the legacy stream; the library then exits the process), hipblasCreate's own among
+// them. All of them wait for the capture as the calls above do
 inline hipError_t lfMemcpy(void* d, const void* s, size_t n, hipMemcpyKind k) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return hipMemcpy(d, s, n, k); }
 inline hipError_t lfMemset(void* d, int v, size_t n) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return hipMemset(d, v, n); }
+inline hipError_t lfFreeAsync(void* p, hipStream_t s) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return hipFreeAsync(p, s); }
+inline hipblasStatus_t lfBlasCreateHeld(hipblasHandle_t* h) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return lfBlasCreate(h); }
+inline hipblasStatus_t lfBlasLtCreateHeld(hipblasLtHandle_t* h) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return hipblasLtCreate(h); }
 #undef cudaMemcpy
 #define cudaMemcpy lfMemcpy
 #undef cudaMemset
 #define cudaMemset lfMemset
+#undef cudaFreeAsync
+#define cudaFreeAsync lfFreeAsync
+#undef cublasCreate
+#define cublasCreate lfBlasCreateHeld
+#undef cublasLtCreate
+#define cublasLtCreate lfBlasLtCreateHeld
 #endif
 // ...and each thread's job log: serveJobs points a job's output at its log by dup2 on the process's stdout and stderr,
 // which threads cannot share; under --multi it sets lfio::log instead, and the AF2 build reads stdout, stderr and
