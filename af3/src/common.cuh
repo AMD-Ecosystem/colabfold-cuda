@@ -75,6 +75,15 @@ inline hipError_t lfMemset(void* d, int v, size_t n) { std::lock_guard<std::recu
 inline hipError_t lfFreeAsync(void* p, hipStream_t s) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return hipFreeAsync(p, s); }
 inline hipblasStatus_t lfBlasCreateHeld(hipblasHandle_t* h) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return lfBlasCreate(h); }
 inline hipblasStatus_t lfBlasLtCreateHeld(hipblasLtHandle_t* h) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return hipblasLtCreate(h); }
+// HIP: a device's legacy stream is made at its first use, under the device's lock, and a memory pool's first allocation
+// is such a use, inside the pool's own lock. hipStreamDestroy, hipFree and hipStreamSynchronize take the two locks the
+// other way round, so on another thread (cf-af3's BLAS warm-up, --multi's lanes, cf-ef2's weight upload) they could
+// stop the process for good. Asked for its id before there is a pool, the stream exists by then
+inline hipError_t lfMemPoolCreate(hipMemPool_t* p, const hipMemPoolProps* props) {
+  unsigned long long id;
+  hipError_t e = hipStreamGetId(hipStreamLegacy, &id);
+  return e != hipSuccess ? e : hipMemPoolCreate(p, props);
+}
 #undef cudaMemcpy
 #define cudaMemcpy lfMemcpy
 #undef cudaMemset
@@ -85,6 +94,8 @@ inline hipblasStatus_t lfBlasLtCreateHeld(hipblasLtHandle_t* h) { std::lock_guar
 #define cublasCreate lfBlasCreateHeld
 #undef cublasLtCreate
 #define cublasLtCreate lfBlasLtCreateHeld
+#undef cudaMemPoolCreate
+#define cudaMemPoolCreate lfMemPoolCreate
 #endif
 // ...and each thread's job log: serveJobs points a job's output at its log by dup2 on the process's stdout and stderr,
 // which threads cannot share; under --multi it sets lfio::log instead, and the AF2 build reads stdout, stderr and
