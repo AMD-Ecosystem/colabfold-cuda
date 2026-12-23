@@ -206,8 +206,12 @@ for port in "${ports[@]}"; do
   # (ROCm: the same units through hipcc - its -O is the device code's level too, so -O3; --use_fast_math's denormal
   # flush, but not clang's fast-math, which would fold away the -INFINITY masks; the shims in hip/shim stand in for
   # the CUDA headers)
+  # (cf-af3 with -ffp-contract=on: hipcc's default, fast, fuses a multiply and an add across statements in the backend,
+  # after its vector passes, so which sums became FMAs changed from one ROCm release to the next and a Boltz-2 affinity
+  # crop's near-tie fell the other way; on fuses within one expression only, decided in the front end, and the fold
+  # takes the same time)
   if [ -n "$hipcc_bin" ]; then
-    hfast=(); [ -z "$fast" ] || hfast=(-fgpu-flush-denormals-to-zero)
+    hfast=(); [ -z "$fast" ] || hfast=(-fgpu-flush-denormals-to-zero); [ "$port" != af3 ] || hfast+=(-ffp-contract=on)
     ( cd "$here/$port" && $prio "$hipcc_bin" -x hip -O3 -std=c++17 $archflags -fgpu-default-stream=per-thread ${hfast[@]+"${hfast[@]}"} \
         -I"$here/hip/shim" -include "$here/hip/cuda_to_hip.h" ${defines[@]+"${defines[@]}"} -c src/$port.cu -o "$out.o" >> "$log" 2>&1 \
       && for x in ${others[@]+"${others[@]}"}; do inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax"); \
