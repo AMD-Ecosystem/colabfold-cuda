@@ -269,6 +269,12 @@ inline bool lfE4m3Fnuz() {
 // run every GEMM on rocBLAS's kernels for the process's life); the toggle is still visible to any other thread that
 // reads the environment at that instant, which no public rocBLAS or hipBLAS API avoids (the variable is the only
 // per-handle switch)
+// (an MI300-series GPU, gfx942: rocBLAS from ROCm 10.2 on hands hipBLASLt GEMMs that 10.1's ran itself, half-precision
+// ones among them (the f32 twin alone does not bring the 10.1 result back). The f16 and bf16 triangle contractions
+// then run on other kernels, their sums rounded in another order, and hipBLASLt loads a kernel library a problem type
+// at the first call: cf-af3's 6MRR fold 2.5 s where it was 0.6 s. So every handle there is made with the variable at 0
+// and has no twin: each GEMM runs on the kernels it ran on with ROCm 10.1, to the bit, and the GEMMs this code wants
+// on hipBLASLt call it themselves)
 inline std::mutex& lfBlasMutex() { static std::mutex m; return m; }
 inline std::vector<std::pair<hipblasHandle_t, hipblasHandle_t>>& lfBlasTwins() {
   static std::vector<std::pair<hipblasHandle_t, hipblasHandle_t>> v;
@@ -280,13 +286,21 @@ inline hipblasHandle_t lfBlasF32(hipblasHandle_t h) {
   return h;
 }
 inline hipblasStatus_t lfBlasCreate(hipblasHandle_t* h) {
-  static const bool split = [] {
+  // 0: as rocBLAS routes; 1: gfx120x, a twin for the f32 GEMMs; 2: gfx942, every GEMM on rocBLAS's own kernels
+  static const int route = [] {
     int d = 0; hipDeviceProp_t p;
-    return getenv("ROCBLAS_USE_HIPBLASLT") == nullptr && hipGetDevice(&d) == hipSuccess &&
-           hipGetDeviceProperties(&p, d) == hipSuccess && strncmp(p.gcnArchName, "gfx120", 6) == 0;
+    if (getenv("ROCBLAS_USE_HIPBLASLT") != nullptr || hipGetDevice(&d) != hipSuccess ||
+        hipGetDeviceProperties(&p, d) != hipSuccess) return 0;
+    return strncmp(p.gcnArchName, "gfx120", 6) == 0 ? 1 : strncmp(p.gcnArchName, "gfx942", 6) == 0 ? 2 : 0;
   }();
-  if (!split) return hipblasCreate(h);
+  if (!route) return hipblasCreate(h);
   std::lock_guard<std::mutex> lock(lfBlasMutex());
+  if (route == 2) {
+    setenv("ROCBLAS_USE_HIPBLASLT", "0", 1);
+    hipblasStatus_t st = hipblasCreate(h);
+    unsetenv("ROCBLAS_USE_HIPBLASLT");
+    return st;
+  }
   hipblasStatus_t st = hipblasCreate(h);
   if (st != HIPBLAS_STATUS_SUCCESS) return st;
   hipblasHandle_t twin = nullptr;
